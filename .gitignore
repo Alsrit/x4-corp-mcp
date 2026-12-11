@@ -1,0 +1,28 @@
+# Native build output (deployed .so is a build artifact, never committed)
+*.so
+*.o
+*.dylib
+*.dll
+bridge-native/x4bridge.so
+x4-mod/x4corp/x4bridge.so
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+uv.lock.tmp
+
+# Local state / logs
+*.log
+audit.jsonl
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp

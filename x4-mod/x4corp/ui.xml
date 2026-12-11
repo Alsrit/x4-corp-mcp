@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<addon name="x4corp">
+  <environment type="menus">
+    <file name="ui/json.lua" />
+    <file name="ui/state.lua" />
+    <file name="ui/transport.lua" />
+    <file name="ui/x4corp.lua" />
+  </environment>
+</addon>

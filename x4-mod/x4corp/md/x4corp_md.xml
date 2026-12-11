@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  X4 Corp MCP - Mission Director companion.
+
+  This script is intentionally additive: it does not patch vanilla MD or UI.
+  It only forwards a small, stable event envelope to Lua.  X4's
+  raise_lua_event only carries scalars/components reliably, so the envelope
+  is a pipe-delimited string:
+
+      "object_destroyed|<idcode>"
+      "object_attacked|<idcode>|<attacker idcode>"
+      "trade_completed|<ware>|<buyer>|<seller>"
+      "game_loaded"
+
+  The Lua transport (ui/transport.lua) parses it and sends JSON to the local
+  MCP server.  Object names and other details are queried by the server, so
+  user-controlled names never need to cross this channel.
+-->
+<mdscript name="x4corp_md">
+  <cues>
+    <cue name="X4Corp_Root" instantiate="true" namespace="this">
+      <conditions>
+        <event_game_loaded />
+      </conditions>
+      <actions>
+        <raise_lua_event name="'x4corp.evt'" param="'game_loaded'" />
+      </actions>
+
+      <cues>
+        <cue name="X4Corp_ObjectDestroyed" instantiate="true">
+          <conditions>
+            <event_object_destroyed />
+          </conditions>
+          <actions>
+            <do_if value="event.object.isplayerowned">
+              <raise_lua_event name="'x4corp.evt'" param="'object_destroyed|' + event.object.idcode" />
+            </do_if>
+          </actions>
+        </cue>
+
+        <cue name="X4Corp_ObjectAttacked" instantiate="true">
+          <conditions>
+            <event_object_attacked />
+          </conditions>
+          <actions>
+            <do_if value="event.object.isplayerowned">
+              <raise_lua_event name="'x4corp.evt'" param="'object_attacked|' + event.object.idcode + '|' + event.param.idcode" />
+            </do_if>
+          </actions>
+        </cue>
+
+        <cue name="X4Corp_BuildFinished" instantiate="true">
+          <conditions>
+            <event_build_finished />
+          </conditions>
+          <actions>
+            <do_if value="event.object.isplayerowned">
+              <raise_lua_event name="'x4corp.evt'" param="'build_finished|' + event.object.idcode" />
+            </do_if>
+          </actions>
+        </cue>
+
+        <cue name="X4Corp_TradeCompleted" instantiate="true">
+          <conditions>
+            <event_trade_completed />
+          </conditions>
+          <actions>
+            <do_if value="event.object.buyer.isplayerowned or event.object.seller.isplayerowned">
+              <raise_lua_event name="'x4corp.evt'" param="'trade_completed|' + event.object.ware.id + '|' + event.object.buyer.idcode + '|' + event.object.seller.idcode" />
+            </do_if>
+          </actions>
+        </cue>
+
+        <cue name="X4Corp_UiTriggered" instantiate="true">
+          <conditions>
+            <event_ui_triggered screen="'x4corp'" />
+          </conditions>
+          <actions>
+            <raise_lua_event name="'x4corp.ui_triggered'" param="'ui_triggered|' + event.param2" />
+          </actions>
+        </cue>
+      </cues>
+    </cue>
+  </cues>
+</mdscript>

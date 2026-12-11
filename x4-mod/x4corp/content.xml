@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<content id="x4corp" name="X4 Corp MCP Bridge" description="Read-only corporation telemetry bridge for X4 Corp MCP. Additive UI + MD extension; does not patch vanilla files." author="x4-corp-mcp" version="100" date="2026-12-12" enabled="1" save="0">
+  <dependency version="900" />
+  <text language="44" name="X4 Corp MCP Bridge" description="Read-only corporation telemetry bridge for X4 Corp MCP." />
+  <text language="7" name="X4 Corp MCP Bridge" description="Мост телеметрии корпорации для X4 Corp MCP (только чтение)." />
+</content>
