@@ -741,8 +741,48 @@ function M.ship_repair_resupply(params)
     if not orders or not orders.give_order then
         return { ok = false, error = "X4CorpOrders unavailable" }
     end
+    if action == "equip" then
+        local deployables = params.deployables
+        if type(deployables) ~= "table" then
+            return { ok = false, error = "deployables map {macro: count} is required for action=equip" }
+        end
+        local ammo = {}
+        for macro_name, cnt in pairs(deployables) do
+            local n = tonumber(cnt)
+            if type(macro_name) == "string" and macro_name ~= "" and n and n > 0 then
+                ammo[#ammo + 1] = { macro = macro_name, count = math.floor(n) }
+            end
+        end
+        if #ammo == 0 then
+            return { ok = false, error = "deployables must contain at least one positive count" }
+        end
+        local Helper = rawget(_G, "Helper")
+        if not Helper or not Helper.callLoadoutFunction or not ffi or not C then
+            return { ok = false, error = "Helper.callLoadoutFunction or ffi.C unavailable" }
+        end
+        local syid = to_64bit_id(shipyard_id)
+        local shipid = to_64bit_id(ship_id)
+        local addinfo = ffi.new("AddBuildTask6Container")
+        local price = tonumber(params.budget) or 100000
+        local ok_bt, btid = pcall(function()
+            return Helper.callLoadoutFunction({ ammo = ammo }, nil, function(loadout, crewtransfer)
+                return C.AddBuildTask6(syid, shipid, "", loadout, price, crewtransfer, false, "", addinfo)
+            end, nil, "UILoadout2")
+        end)
+        local tid = ok_bt and normalize_id(btid) or nil
+        local verified = ok_bt and tid ~= nil and tid ~= "0"
+        return {
+            ok = verified,
+            verified = verified,
+            build_task_id = tid,
+            ship_id = normalize_id(ship_id),
+            shipyard_id = normalize_id(shipyard_id),
+            deployables = ammo,
+            error = (not ok_bt) and tostring(btid) or nil,
+        }
+    end
     if action ~= "resupply" and action ~= "repair" then
-        return { ok = false, error = "action must be repair or resupply" }
+        return { ok = false, error = "action must be repair, resupply or equip" }
     end
     local resupply = action == "resupply"
     return orders.give_order({

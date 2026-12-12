@@ -361,6 +361,24 @@ function M.give_order(params)
         }
     end
 
+    -- Special case: MoveWait through an unexplored gate/accelerator uses global CreateOrder
+    if not is_default and order_id == "MoveWait" and type(params.params) == "table" and params.params.gate ~= nil then
+        local conv = rawget(_G, "ConvertStringToLuaID")
+        local gate_val = conv and conv(tostring(params.params.gate)) or to_64bit_id(params.params.gate)
+        local ok_g, err_g = call_global("CreateOrder", luaid, "MoveWait", { gate = gate_val }, false, false, false)
+        local snap = M.get_orders({ ship_id = ship_id })
+        local ok_cnt = ok_g and (snap.count or 0) > 0
+        return {
+            ok = ok_cnt,
+            verified = ok_cnt,
+            ship_id = normalize_id(ship_id),
+            order_id = "MoveWait",
+            gate = normalize_id(params.params.gate),
+            error = (not ok_g) and tostring(err_g) or nil,
+            snapshot = snap,
+        }
+    end
+
     -- 2. CreateOrder (prefer C.CreateOrder with uint64 UniverseID, fallback to global)
     local ok_cr, order_idx = call_c("CreateOrder", luaid, order_id, is_default)
     if not ok_cr then

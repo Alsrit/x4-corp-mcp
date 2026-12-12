@@ -830,14 +830,22 @@ def build_server(profile: str | None = None) -> MCPServer:
         ship_id: str,
         shipyard_id: str,
         action: str = "repair",
+        deployables: dict[str, int] | None = None,
     ) -> dict[str, Any]:
-        """Send a ship to a shipyard/wharf/equipment dock for repair or resupply (action: repair or resupply)."""
+        """Repair, resupply or equip deployables (satellites/probes) at a shipyard/wharf/equipment dock (action: repair, resupply, equip)."""
         act = action.lower().strip()
-        if act not in {"repair", "resupply"}:
-            raise ValueError("action must be repair or resupply")
+        if act not in {"repair", "resupply", "equip"}:
+            raise ValueError("action must be repair, resupply or equip")
+        payload: dict[str, Any] = {
+            "ship_id": str(ship_id).strip(),
+            "shipyard_id": str(shipyard_id).strip(),
+            "action": act,
+        }
+        if deployables:
+            payload["deployables"] = {str(k).strip(): int(v) for k, v in deployables.items()}
         return await _call(
             "ship_repair_resupply",
-            {"ship_id": str(ship_id).strip(), "shipyard_id": str(shipyard_id).strip(), "action": act},
+            payload,
             timeout=20.0,
             object_id=ship_id,
         )
