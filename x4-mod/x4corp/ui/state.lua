@@ -404,6 +404,8 @@ local function get_order_definitions(limit)
     return out, nil
 end
 
+M.orders = get_order_definitions
+
 local function get_wares(limit)
     if not ffi then return nil, "ffi unavailable" end
     local tags, research, licence, exclusion = "", false, nil, ""
@@ -549,7 +551,7 @@ function M.empire_overview()
     if n then out.ships = n end
     local s = count_any("GetNumAllFactionStations", "player")
     if s then out.stations = s end
-    local b = count_any("GetNumPlayerShipBuildTasks", false, false)
+    local b = count_any("GetNumPlayerShipBuildTasks", false, true)
     if b then out.ship_build_tasks = b end
     local a = count_any("GetNumPlayerAlerts")
     if a then out.alerts = a end

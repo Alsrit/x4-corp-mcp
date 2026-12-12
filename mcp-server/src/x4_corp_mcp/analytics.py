@@ -1,5 +1,6 @@
 """Bounded cash-flow history in host wall-clock seconds."""
 
+import asyncio
 import json
 import logging
 import math
@@ -31,6 +32,7 @@ class Analytics:
         self.clock = clock
         self.path = Path(state_path).expanduser() if state_path else None
         self.last_write = -math.inf
+        self._writer = None
         self.reset()
         if self.path:
             self._load()
@@ -66,12 +68,27 @@ class Analytics:
         if not self.path:
             return
         self.last_write = self.clock()
+        snapshot = dict(version=1, started=self.started, net=self.session_net,
+                        trades=list(self.trades), balances=list(self.balances))
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return self._write(snapshot)
+        previous = self._writer
+
+        async def save():
+            if previous:
+                await previous
+            await asyncio.to_thread(self._write, snapshot)
+
+        self._writer = loop.create_task(save())
+        return self._writer
+
+    def _write(self, snapshot):
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(json.dumps(dict(version=1, started=self.started, net=self.session_net,
-                                           trades=list(self.trades), balances=list(self.balances)),
-                                      allow_nan=False, separators=(",", ":")))
+            tmp.write_text(json.dumps(snapshot, allow_nan=False, separators=(",", ":")))
             os.replace(tmp, self.path)
         except (OSError, ValueError, TypeError) as exc:
             logging.warning("Cannot save analytics: %s", exc)

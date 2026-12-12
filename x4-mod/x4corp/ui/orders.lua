@@ -481,7 +481,14 @@ local function prepare_navigation(ship, id, raw, enabled, default)
     end
     if p.timeout ~= nil then p.timeout = number(p.timeout, 0, id == "Explore" and 86400 or 36000, "timeout") end
     if p.radius ~= nil then p.radius = number(p.radius, 0, 350000, "radius") end
-    if p.destination ~= nil then p.destination = position(p.destination) end
+    if p.destination ~= nil then
+        local raw_position = p.destination
+        p.destination = position(raw_position)
+        if id == "Explore" and not p.targetspace and enabled and not default
+                and (raw_position[2] or raw_position.x or raw_position.y or raw_position.z) then
+            p.targetspace = p.destination.sector
+        end
+    end
     if enabled and not default then
         local ok, pilot = call_global("GetComponentData", ship, "assignedpilot")
         if ok and (not pilot or normalize_id(pilot) == "0") then error("ship has no assigned pilot", 0) end
@@ -511,8 +518,14 @@ local function prepare_navigation(ship, id, raw, enabled, default)
                 error("destination sector differs from targetspace", 0)
             end
             p.destination = p.destination or { to_param_lua_id(p.targetspace), {0, 0, 0} }
-        elseif not is_class(p.targetspace, "gate") and not is_class(p.targetspace, "highwayentrygate") then
-            error("targetspace must be a sector, gate or highway entry", 0)
+        else
+            local gate, err = move_through_gate(p.targetspace)
+            if not gate then error(err, 0) end
+            if p.destination and normalize_id(serialize_param_value(p.destination[1]))
+                    ~= normalize_id(serialize_param_value(gate.destination[1])) then
+                error("destination differs from gate exit sector", 0)
+            end
+            p.destination = nil
         end
         p.targetspace = to_param_lua_id(p.targetspace)
     else
@@ -593,7 +606,7 @@ function M.give_order(params)
     end
     if native then
         local counted, before = call_c("GetNumOrders", luaid)
-        local ok, result = call_global("CreateOrder", luaid, order_id, args, false, false, false)
+        local ok, result = call_global("CreateOrder", luaid, order_id, args, false, false, false, nil, nil, nil, true)
         local index = ok and as_number(result)
         local snap = M.get_orders({ ship_id = ship_id })
         -- Some global wrappers return no index. Accept only a new appended

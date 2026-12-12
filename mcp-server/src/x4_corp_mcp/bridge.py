@@ -108,7 +108,8 @@ class X4BridgeServer:
         self._ids = itertools.count(1)
         self._object_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._operation_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
-        self._op_cache: dict[str, dict[str, Any]] = {}
+        self._op_cache: dict[str, dict[str, Any] | None] = {}
+        self.generation = 0
 
         self._events: deque[EventRecord] = deque(maxlen=event_buffer)
         self._event_seq = 0
@@ -174,7 +175,9 @@ class X4BridgeServer:
         self._writer_task = None
         self._client_task = None
         self._fail_pending(BridgeNotConnected("bridge stopped"))
-        self.analytics.flush()
+        write = self.analytics.flush()
+        if write:
+            await write
         await self._audit({"event": "stop"})
 
     # --------------------------------------------------------------- client
@@ -187,6 +190,8 @@ class X4BridgeServer:
         self._writer = writer
         self._write_queue = asyncio.Queue()
         self._client_task = asyncio.current_task()
+        self.generation += 1
+        self._op_cache.clear()
         self._client_info = {}
         self._connected_at = time.monotonic()
         self._last_msg = self._connected_at
@@ -285,6 +290,9 @@ class X4BridgeServer:
             )
             self._events.append(record)
             if record.name == "game_loaded":
+                self.generation += 1
+                self._op_cache.clear()
+                self._fail_pending(BridgeNotConnected("game loaded"))
                 self.analytics.reset()
                 self.analytics.flush()
                 self.watchdog.reset()
@@ -333,15 +341,30 @@ class X4BridgeServer:
         ``operation_id`` returns the cached outcome instead of duplicating
         financial transfers, ship orders or plot reservations.
         """
-        async def _run() -> Any:
-            if operation_id and operation_id in self._op_cache:
-                return {**self._op_cache[operation_id], "idempotent_replay": True}
-            res = await self._request_unlocked(method, params, timeout)
-            if operation_id and isinstance(res, dict):
+        generation = self.generation
+
+        def remember(outcome: dict[str, Any] | None) -> None:
+            if operation_id and generation == self.generation:
                 if len(self._op_cache) >= 500:
-                    oldest = next(iter(self._op_cache))
-                    self._op_cache.pop(oldest, None)
-                self._op_cache[operation_id] = dict(res)
+                    self._op_cache.pop(next(iter(self._op_cache)))
+                self._op_cache[operation_id] = outcome
+
+        async def _run() -> Any:
+            if generation != self.generation:
+                raise BridgeNotConnected("game session changed")
+            if operation_id and operation_id in self._op_cache:
+                cached = self._op_cache[operation_id]
+                if cached is None:
+                    raise BridgeTimeout(f"{method}: previous outcome unknown; inspect game state before retry")
+                return {**cached, "idempotent_replay": True}
+            try:
+                res = await self._request_unlocked(method, params, timeout, object_id, operation_id)
+            except (BridgeTimeout, asyncio.CancelledError):
+                # A lost response is not evidence that the game skipped a debit.
+                remember(None)
+                raise
+            if isinstance(res, dict):
+                remember(dict(res))
             return res
 
         async with contextlib.AsyncExitStack() as locks:
@@ -356,6 +379,8 @@ class X4BridgeServer:
         method: str,
         params: dict[str, Any] | None,
         timeout: float | None,
+        object_id: str | int | None,
+        operation_id: str | None,
     ) -> Any:
         writer = self._writer
         queue = self._write_queue
@@ -387,7 +412,8 @@ class X4BridgeServer:
                 {
                     "event": "request_timeout",
                     "method": method,
-                    "object_id": None,
+                    "object_id": object_id,
+                    "operation_id": operation_id,
                     "duration": round(time.monotonic() - started, 4),
                 }
             )

@@ -12,9 +12,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import json
 import math
 import os
 import time
+from uuid import uuid4
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -62,7 +65,7 @@ CORE_TOOLS = frozenset({
 })
 
 _bridge: X4BridgeServer | None = None
-_brief_cache: dict[str, Any] = {"fp": None, "next_since": 0}
+OPPORTUNITY_TTL = 12.0
 _catalog_cache: dict[str, Any] = {"at": 0.0, "data": None, "error": None}
 _mods_cache: dict[str, Any] = {"at": 0.0, "data": None}
 CATALOG_TTL = 300.0
@@ -77,7 +80,9 @@ def get_bridge() -> X4BridgeServer:
 
 def _tool_error(exc: Exception) -> ToolError | RuntimeError:
     if isinstance(exc, BridgeRequestError) and isinstance(exc.result, dict):
-        fields = ("build_task_id", "payment", "estimated_price", "budget", "requested", "free", "capacity", "order_idx")
+        fields = ("build_task_id", "payment", "estimated_price", "budget", "requested", "free", "capacity",
+                  "order_idx", "station_id", "plot_reserved", "plan_status", "funded", "funding_requested",
+                  "plot", "equip_status", "price", "transferred_amount")
         details = {key: exc.result[key] for key in fields if key in exc.result}
         if details:
             hint = "; check existing task before retrying" if "build_task_id" in details else ""
@@ -151,6 +156,11 @@ def _mods_summary() -> dict[str, Any]:
     }
 
 
+def _item_id(operation_id: str, method: str, *values: Any) -> str:
+    digest = hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+    return f"{operation_id}:{method}:{digest}"
+
+
 def build_server(profile: str | None = None) -> MCPServer:
     active_profile = (profile or MCP_PROFILE or "full").lower().strip()
     if active_profile not in {"full", "core"}:
@@ -188,6 +198,30 @@ def build_server(profile: str | None = None) -> MCPServer:
         lifespan=lifespan,
     )
 
+    brief_cache = {}
+    opportunities = {}
+    snapshot_lock = asyncio.Lock()
+
+    async def opportunity(mode, known_only, wares, *, fresh=False):
+        bridge = get_bridge()
+        key = (bridge, bridge.generation, mode, known_only, tuple(sorted(set(wares or []))))
+        async with snapshot_lock:
+            hit = opportunities.get(key)
+            if not fresh and hit and time.monotonic() - hit[0] < OPPORTUNITY_TTL:
+                return hit[1]
+            args = dict(mode=mode, known_only=known_only, wares=list(key[-1]))
+            # The Lua snapshot only includes ships and ware transport types with role.
+            if mode in ("trade", "mining"):
+                args["role"] = "mine" if mode == "mining" else "trade"
+            data = await _call("opportunity_snapshot", args, 45)
+            if len(opportunities) >= 8:
+                opportunities.pop(next(iter(opportunities)))
+            if not fresh and data.get("ok", True) and "sectors" in data:
+                opportunities[key] = time.monotonic(), data
+            elif fresh:
+                opportunities.pop(key, None)
+            return data
+
     @mcp.tool()
     async def x4_brief(since: int | None = None, limit: int = 5) -> dict[str, Any]:
         """Compact corporation snapshot (money, counts, top ships/stations, events). Pass since for delta."""
@@ -209,10 +243,13 @@ def build_server(profile: str | None = None) -> MCPServer:
         events_raw = ev_res.get("events") if isinstance(ev_res, dict) else []
         next_since = ev_res.get("next_since", ev_since) if isinstance(ev_res, dict) else ev_since
 
-        ov_raw = await _call("empire_overview", timeout=10.0)
+        session = (bridge, bridge.generation)
+        ov_raw, fleets_raw, stations_raw = await asyncio.gather(
+            _call("empire_overview", timeout=10.0),
+            _call("list_fleets", {"limit": lim}, timeout=15.0),
+            _call("list_stations", {"limit": lim}, timeout=15.0),
+        )
         ov = ov_raw.get("overview") if isinstance(ov_raw, dict) and isinstance(ov_raw.get("overview"), dict) else (ov_raw if isinstance(ov_raw, dict) else {})
-        fleets_raw = await _call("list_fleets", {"limit": lim}, timeout=15.0)
-        stations_raw = await _call("list_stations", {"limit": lim}, timeout=15.0)
 
         fleets_c = compact.compact_fleets(fleets_raw, limit=lim, detail="compact")
         stations_c = compact.compact_stations(stations_raw, limit=lim, detail="compact")
@@ -247,11 +284,10 @@ def build_server(profile: str | None = None) -> MCPServer:
             "next_since": next_since,
         }
         fp = compact.brief_fingerprint(payload)
-        prev_fp = _brief_cache.get("fp")
-        _brief_cache["fp"] = fp
-        _brief_cache["next_since"] = next_since
+        previous = brief_cache.get(lim)
+        brief_cache[lim] = (session, fp, next_since)
 
-        if since is not None and prev_fp == fp and not compact_events:
+        if since is not None and previous == (session, fp, since) and not compact_events:
             return {
                 "ok": True,
                 "unchanged": True,
@@ -299,7 +335,7 @@ def build_server(profile: str | None = None) -> MCPServer:
     @mcp.tool()
     async def x4_treasury_rebalance(
         target_ratio: float = 1.0, sweep_above_ratio: float = 1.5,
-        min_player_reserve: float = 1_000_000.0, execute: bool = False,
+        min_player_reserve: float = 1_000_000.0, execute: bool = False, operation_id: str | None = None,
     ) -> dict[str, Any]:
         """Preview sweeps then poorest-first station funding. execute=true transfers whole credits."""
         if not (0 < target_ratio <= sweep_above_ratio < math.inf and 0 <= min_player_reserve < math.inf):
@@ -309,6 +345,8 @@ def build_server(profile: str | None = None) -> MCPServer:
             result = strategy.treasury_rebalance(snap, target_ratio, sweep_above_ratio, min_player_reserve)
             result["execute"] = execute
             if execute:
+                operation_id = operation_id or uuid4().hex
+                result["operation_id"] = operation_id
                 targets = {r["station_id"]: r.get("target") for r in result["stations"]}
                 cash = result["player_balance"]
                 for item in result["plan"]:
@@ -318,9 +356,9 @@ def build_server(profile: str | None = None) -> MCPServer:
                         item.update(verified=False, error="insufficient confirmed funds")
                         continue
                     try:
-                        res = await _call("station_transfer_funds", {
-                            **item, "target": targets[sid], "min_player_reserve": min_player_reserve,
-                        }, 20, object_id=sid)
+                        payload = {**item, "target": targets[sid], "min_player_reserve": min_player_reserve}
+                        res = await _call("station_transfer_funds", payload, 20, object_id=sid,
+                                          operation_id=_item_id(operation_id, "treasury_rebalance", payload))
                         item["verified"] = res.get("verified", False)
                         if item["verified"]:
                             delta = item["amount"] if sweep else -item["amount"]
@@ -334,7 +372,7 @@ def build_server(profile: str | None = None) -> MCPServer:
     @mcp.tool()
     async def x4_auto_deploy_fleet(
         role: str = "mine", max_jumps: int = 1, only_idle: bool = True,
-        ship_ids: list[str] | None = None, execute: bool = False,
+        ship_ids: list[str] | None = None, execute: bool = False, operation_id: str | None = None,
     ) -> dict[str, Any]:
         """Plan independent miners or traders on known routes. execute=true changes default behaviours."""
         if role not in ("mine", "trade") or not 0 <= max_jumps <= 100:
@@ -342,36 +380,63 @@ def build_server(profile: str | None = None) -> MCPServer:
         if ship_ids is not None:
             ship_ids = [_component_id(i, "ship_id") for i in ship_ids]
         wares = [w for group in strategy.MINER_WARES.values() for w in group] if role == "mine" else []
-        snap = await _call("opportunity_snapshot", dict(role=role, known_only=True, wares=wares,
-                           mode="mining" if role == "mine" else "trade"), 45)
+        snap = await opportunity("mining" if role == "mine" else "trade", True, wares, fresh=execute)
         if "ships" not in snap:
             raise ToolError("update the x4corp UI extension for fleet deployment")
         result = strategy.auto_deploy_fleet(snap, role, max_jumps, only_idle, ship_ids)
         result["execute"] = execute
         if execute:
-            for item in result["plan"]:
+            operation_id = operation_id or uuid4().hex
+            result["operation_id"] = operation_id
+            slots = asyncio.Semaphore(8)
+
+            async def deploy(item):
                 sid = item["ship_id"]
+                payload = dict(ship_id=sid, order_id=item["order_id"], params=item["params"],
+                               is_default=True, enable=True, auto_deploy=True, only_idle=only_idle)
                 try:
-                    res = await _call("give_order", dict(ship_id=sid, order_id=item["order_id"],
-                                      params=item["params"], is_default=True, enable=True,
-                                      auto_deploy=True, only_idle=only_idle), 20, object_id=sid)
+                    async with slots:
+                        res = await _call("give_order", payload, 20, object_id=sid,
+                                          operation_id=_item_id(operation_id, "auto_deploy_fleet", payload))
                     item["verified"] = res.get("verified", False)
                     if not item["verified"]:
                         item["error"] = res.get("error", "unconfirmed order")
                 except (ToolError, RuntimeError) as exc:
                     item.update(verified=False, error=str(exc))
+
+            await asyncio.gather(*(deploy(item) for item in result["plan"]))
         return result
 
     @mcp.tool()
     async def x4_factory_advisor(
         sector_id: str | None = None, max_jumps: int = 3, wares: list[str] | None = None, top: int = 8,
+        mode: str = "market", shipyard_tier: str = "medium",
+        module_targets: dict[str, StrictInt] | None = None, sell_per_hour: dict[str, float] | None = None,
+        ships_per_hour: dict[str, float] | None = None, factory_sunlight: float | str = 1.0,
+        energy_site_sunlight: float | str | None = None, imports_per_hour: dict[str, float] | None = None,
+        workforce: bool = True, miner_cargo_m3: dict[str, float] | None = None,
+        miner_trip_min: float = 30, freighter_cargo_m3: float = 30000, freighter_trip_min: float = 40,
+        buffer_hours: float = 3,
     ) -> dict[str, Any]:
-        """Rank unmet demand in known markets globally or within a sector radius; suggest buyer hubs."""
+        """Rank market demand, or mode=terran: offline closed loop (none/medium/mega shipyard tier).
+        Use sunlight like '13%' and optional '714%' for a separate energy site. Add docks to station lists.
+        """
+        if mode == "terran":
+            return strategy.terran_economy_blueprint(
+                shipyard_tier=shipyard_tier, module_targets=module_targets, sell_per_hour=sell_per_hour,
+                ships_per_hour=ships_per_hour, factory_sunlight=factory_sunlight,
+                energy_site_sunlight=energy_site_sunlight, imports_per_hour=imports_per_hour,
+                workforce=workforce, miner_cargo_m3=miner_cargo_m3, miner_trip_min=miner_trip_min,
+                freighter_cargo_m3=freighter_cargo_m3, freighter_trip_min=freighter_trip_min,
+                buffer_hours=buffer_hours,
+            )
+        if mode != "market":
+            raise ToolError("mode must be market or terran")
         if not 0 <= max_jumps <= 100 or not 1 <= top <= 100:
             raise ToolError("max_jumps must be 0..100 and top 1..100")
         if sector_id is not None:
             sector_id = _component_id(sector_id, "sector_id")
-        snap = await _call("opportunity_snapshot", dict(mode="trade", wares=wares or [], known_only=True), 45)
+        snap = await opportunity("trade", True, wares)
         return strategy.factory_advisor(snap, sector_id, max_jumps, wares, top)
 
     @mcp.tool()
@@ -382,13 +447,13 @@ def build_server(profile: str | None = None) -> MCPServer:
         """Rank mining and/or trade routes by potential Cr per leg. Volume is in ware units."""
         if mode not in ("all", "mining", "trade") or not 0 <= max_jumps <= 100 or not 1 <= limit <= 100:
             raise ToolError("use all/mining/trade, max_jumps 0..100, limit 1..100")
-        snap = await _call("opportunity_snapshot", dict(mode=mode, wares=wares or [], known_only=known_only), 45)
+        snap = await opportunity(mode, known_only, wares)
         return strategy.opportunities(snap, mode, wares, max_jumps, known_only, limit)
 
     @mcp.tool()
     async def x4_scout_plan(
         action: str, sector_id: str | None = None, ship_ids: list[str] | None = None,
-        deployable: str | None = None, max_targets: int = 10, execute: bool = False,
+        deployable: str | None = None, max_targets: int = 10, execute: bool = False, operation_id: str | None = None,
     ) -> dict[str, Any]:
         """Plan satellites/probes in player or specified sector, or gates across known sectors.
         Defaults to free scouts. Only execute=true appends orders; inspect partial failures before retrying.
@@ -404,12 +469,15 @@ def build_server(profile: str | None = None) -> MCPServer:
         result = strategy.scout(snap, action, deployable, max_targets)
         result["execute"] = execute
         if execute:
+            operation_id = operation_id or uuid4().hex
+            result["operation_id"] = operation_id
             for item in result["plan"]:
                 try:
                     if action == "gates":
-                        res = await x4_ship_give_order(item["ship_id"], "MoveWait", {"gate": item["gate"]})
+                        res = await x4_ship_give_order(item["ship_id"], "MoveWait", {"gate": item["gate"]},
+                                                       operation_id=_item_id(operation_id, "gate", item))
                     else:
-                        res = await x4_ship_deploy_object(**item)
+                        res = await x4_ship_deploy_object(**item, operation_id=_item_id(operation_id, "deploy", item))
                     item["verified"] = res.get("verified", False)
                     item["order_idx"] = res.get("order_idx")
                     if not item["verified"]:
@@ -593,6 +661,7 @@ def build_server(profile: str | None = None) -> MCPServer:
         params: dict[str, Any] | None = None,
         is_default: bool = False,
         enable: bool = True,
+        operation_id: str | None = None,
     ) -> dict[str, Any]:
         """Issue any vanilla or modded order to a ship with pre-check and read-after-write verification.
 
@@ -615,7 +684,7 @@ def build_server(profile: str | None = None) -> MCPServer:
         }
         if params:
             payload["params"] = params
-        return await _call("give_order", payload, timeout=20.0, object_id=ship_id)
+        return await _call("give_order", payload, timeout=20.0, object_id=ship_id, operation_id=operation_id)
 
     @mcp.tool()
     async def x4_ship_manage_orders(
@@ -956,7 +1025,7 @@ def build_server(profile: str | None = None) -> MCPServer:
         in_progress: bool = False,
         include_upgrade: bool = True,
     ) -> dict[str, Any]:
-        """Inspect queued and in-progress ship/station build tasks."""
+        """Without container_id: player ship tasks. With a yard ID: its queue. Set in_progress for active builds."""
         payload: dict[str, Any] = {
             "in_progress": bool(in_progress),
             "include_upgrade": bool(include_upgrade),
@@ -1052,15 +1121,17 @@ def build_server(profile: str | None = None) -> MCPServer:
         action: str = "repair",
         deployables: dict[str, StrictInt] | None = None,
         budget: StrictInt | None = None,
+        operation_id: str | None = None,
     ) -> dict[str, Any]:
         """Queue repair/resupply or equip additional deployables {macro: positive count}.
 
+        bind_equip: attach a unique queued modification to an idle ship without another purchase.
         Equip only: budget caps total price in credits (0 permits free upgrades only).
         Success confirms queueing, not completion. Check build_task_id before retrying.
         """
         act = action.lower().strip()
-        if act not in {"repair", "resupply", "equip"}:
-            raise ToolError("action must be repair, resupply or equip")
+        if act not in {"repair", "resupply", "equip", "bind_equip"}:
+            raise ToolError("action must be repair, resupply, equip or bind_equip")
         ship_id = _component_id(ship_id, "ship_id")
         shipyard_id = _component_id(shipyard_id, "shipyard_id")
         if act == "equip" and not deployables:
@@ -1086,7 +1157,7 @@ def build_server(profile: str | None = None) -> MCPServer:
             "ship_repair_resupply",
             payload,
             timeout=20.0,
-            object_id=ship_id,
+            object_id=ship_id, operation_id=operation_id,
         )
 
     @mcp.tool()
@@ -1152,10 +1223,11 @@ def build_server(profile: str | None = None) -> MCPServer:
     ) -> dict[str, Any]:
         """Design a station construction plan XML from scratch (no existing plan needed) and optionally import it into X4.
 
-        Each module dict needs ``macro`` and optional ``x``, ``y``, ``z``, ``yaw``.
+        Each module needs macro, optional count, x/y/z (pinned metres), yaw (degrees).
+        Pass recommended_plot_size (metres) to x4_station_project.
         """
-        _, out_path = plans_builder.generate_station_plan_xml(
-            plan_id, name, modules, spacing=float(spacing)
+        _, out_path, layout = await asyncio.to_thread(
+            plans_builder.design_station_plan, plan_id, name, modules, spacing=float(spacing)
         )
         imported = False
         import_error = None
@@ -1173,7 +1245,7 @@ def build_server(profile: str | None = None) -> MCPServer:
             "ok": True,
             "plan_id": plan_id.strip(),
             "name": name.strip(),
-            "module_count": len(modules),
+            **layout.report(),
             "path": str(out_path),
             "imported": imported,
             "import_error": import_error,
@@ -1224,8 +1296,17 @@ def build_server(profile: str | None = None) -> MCPServer:
         size_y: float = 4000.0,
         size_z: float = 4000.0,
         operation_id: str | None = None,
+        apply_plan: bool = False,
+        fund_build_storage: StrictInt = 0,
     ) -> dict[str, Any]:
-        """Validate a construction plan (missing blueprints), reserve/pay a plot and inspect build storage deficit."""
+        """Validate a plan, reserve/pay a plot and inspect build storage.
+        apply_plan opens and confirms the vanilla planner on an empty plot (free UI required).
+        fund_build_storage caps the deficit transfer in Cr, separate from plot fees.
+        """
+        if apply_plan and (not (plan_id or "").strip() or not (station_id or sector_id)):
+            raise ToolError("apply_plan needs plan_id and station_id or sector_id")
+        if not 0 <= fund_build_storage < 2**53 or (fund_build_storage and not (station_id or apply_plan)):
+            raise ToolError("fund_build_storage requires a nonnegative exact Cr cap and station_id or apply_plan")
         payload: dict[str, Any] = {
             "x": float(x),
             "y": float(y),
@@ -1240,6 +1321,13 @@ def build_server(profile: str | None = None) -> MCPServer:
             payload["station_id"] = str(station_id).strip()
         if plan_id:
             payload["plan_id"] = plan_id.strip()
+        if apply_plan:
+            payload["apply_plan"] = True
+            expected = await asyncio.to_thread(plans_builder.expected_modules, payload["plan_id"])
+            if expected:
+                payload["expected_modules"] = expected
+        if fund_build_storage:
+            payload["fund_build_storage"] = fund_build_storage
         return await _call(
             "station_project",
             payload,
@@ -1396,6 +1484,7 @@ def build_server(profile: str | None = None) -> MCPServer:
         y: float = 0.0,
         z: float = 0.0,
         amount: StrictInt = 1,
+        operation_id: str | None = None,
     ) -> dict[str, Any]:
         """Deploy satellites, probes, navigation beacons, laser towers or mines at sector coordinates (m).
 
@@ -1419,101 +1508,56 @@ def build_server(profile: str | None = None) -> MCPServer:
                 "z": float(z),
             },
             timeout=20.0,
-            object_id=ship_id,
+            object_id=ship_id, operation_id=operation_id,
         )
+
+    async def batch(method, id_field, payloads, output, operation_id):
+        operation_id = operation_id or uuid4().hex
+        slots = asyncio.Semaphore(8)
+
+        async def one(payload):
+            oid = payload[id_field]
+            try:
+                async with slots:
+                    res = await _call(method, payload, timeout=20, object_id=oid,
+                                      operation_id=_item_id(operation_id, method, payload))
+                return {id_field: oid, "ok": bool(res.get("ok")), output: res.get(output)}
+            except Exception as exc:
+                return {id_field: oid, "ok": False, "error": str(exc)}
+
+        results = await asyncio.gather(*(one(p) for p in payloads))
+        succeeded = sum(r["ok"] for r in results)
+        return dict(ok=succeeded == len(results), total=len(results), succeeded=succeeded,
+                    results=results, operation_id=operation_id)
 
     @mcp.tool()
     async def x4_batch_fleet_order(
-        ship_ids: list[str],
-        order_id: str,
-        params: dict[str, Any] | None = None,
-        is_default: bool = False,
+        ship_ids: list[str], order_id: str, params: dict[str, Any] | None = None,
+        is_default: bool = False, operation_id: str | None = None,
     ) -> dict[str, Any]:
-        """Issue the same order across multiple ships with per-ship serialization and read-after-write summary."""
-        results = []
-        succeeded = 0
-        for sid in ship_ids:
-            try:
-                res = await _call(
-                    "give_order",
-                    {
-                        "ship_id": str(sid).strip(),
-                        "order_id": order_id.strip(),
-                        "params": params or {},
-                        "is_default": bool(is_default),
-                        "enable": True,
-                    },
-                    timeout=20.0,
-                    object_id=sid,
-                )
-                ok = bool(isinstance(res, dict) and res.get("ok"))
-                if ok:
-                    succeeded += 1
-                results.append({"ship_id": sid, "ok": ok, "verified": res.get("verified") if isinstance(res, dict) else False})
-            except Exception as exc:  # noqa: BLE001
-                results.append({"ship_id": sid, "ok": False, "error": str(exc)})
-        return {"ok": succeeded == len(ship_ids), "total": len(ship_ids), "succeeded": succeeded, "results": results}
+        """Issue orders with per-ship serialization. Reuse operation_id for retries."""
+        payloads = [dict(ship_id=sid.strip(), order_id=order_id.strip(), params=params or {},
+                         is_default=is_default, enable=True) for sid in ship_ids]
+        return await batch("give_order", "ship_id", payloads, "verified", operation_id)
 
     @mcp.tool()
-    async def x4_batch_rename(renames: dict[str, str]) -> dict[str, Any]:
+    async def x4_batch_rename(renames: dict[str, str], operation_id: str | None = None) -> dict[str, Any]:
         """Batch rename ships/stations: maps object_id -> new_name with read-after-write verification."""
-        results = []
-        succeeded = 0
-        for oid, new_name in renames.items():
-            try:
-                res = await _call(
-                    "fleet_rename",
-                    {"object_id": str(oid).strip(), "name": str(new_name).strip()},
-                    timeout=15.0,
-                    object_id=oid,
-                )
-                ok = bool(isinstance(res, dict) and res.get("ok"))
-                if ok:
-                    succeeded += 1
-                results.append({"object_id": oid, "ok": ok, "name": res.get("name") if isinstance(res, dict) else None})
-            except Exception as exc:  # noqa: BLE001
-                results.append({"object_id": oid, "ok": False, "error": str(exc)})
-        return {"ok": succeeded == len(renames), "total": len(renames), "succeeded": succeeded, "results": results}
+        payloads = [dict(object_id=oid.strip(), name=name.strip()) for oid, name in renames.items()]
+        return await batch("fleet_rename", "object_id", payloads, "name", operation_id)
 
     @mcp.tool()
     async def x4_batch_station_policy(
-        station_ids: list[str],
-        ware: str,
-        buyable: bool | None = None,
-        sellable: bool | None = None,
-        buy_price: int | None = None,
-        sell_price: int | None = None,
-        trade_rule_id: int | None = None,
-        trade_rule_type: str = "buy",
+        station_ids: list[str], ware: str, buyable: bool | None = None, sellable: bool | None = None,
+        buy_price: int | None = None, sell_price: int | None = None, trade_rule_id: int | None = None,
+        trade_rule_type: str = "buy", operation_id: str | None = None,
     ) -> dict[str, Any]:
         """Apply a ware policy across multiple stations in one batch call."""
-        results = []
-        succeeded = 0
-        for stid in station_ids:
-            payload: dict[str, Any] = {
-                "station_id": str(stid).strip(),
-                "ware": ware.strip(),
-                "trade_rule_type": trade_rule_type.strip(),
-            }
-            if buyable is not None:
-                payload["buyable"] = bool(buyable)
-            if sellable is not None:
-                payload["sellable"] = bool(sellable)
-            if buy_price is not None:
-                payload["buy_price"] = int(buy_price)
-            if sell_price is not None:
-                payload["sell_price"] = int(sell_price)
-            if trade_rule_id is not None:
-                payload["trade_rule_id"] = int(trade_rule_id)
-            try:
-                res = await _call("station_set_ware_policy", payload, timeout=20.0, object_id=stid)
-                ok = bool(isinstance(res, dict) and res.get("ok"))
-                if ok:
-                    succeeded += 1
-                results.append({"station_id": stid, "ok": ok, "verified": res.get("verified") if isinstance(res, dict) else False})
-            except Exception as exc:  # noqa: BLE001
-                results.append({"station_id": stid, "ok": False, "error": str(exc)})
-        return {"ok": succeeded == len(station_ids), "total": len(station_ids), "succeeded": succeeded, "results": results}
+        policy = dict(ware=ware.strip(), trade_rule_type=trade_rule_type.strip(), buyable=buyable,
+                      sellable=sellable, buy_price=buy_price, sell_price=sell_price, trade_rule_id=trade_rule_id)
+        fields = {k: v for k, v in policy.items() if v is not None}
+        payloads = [dict(station_id=sid.strip(), **fields) for sid in station_ids]
+        return await batch("station_set_ware_policy", "station_id", payloads, "verified", operation_id)
 
     @mcp.tool()
     async def x4_eval(code: str) -> dict[str, Any]:

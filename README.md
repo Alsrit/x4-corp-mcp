@@ -146,6 +146,16 @@ uv run x4-corp-mcp
   across known markets, or within the specified gate radius. Prices are
   demand-weighted; the demand/supply ratio is null for zero supply. Hubs
   are ranked by local demand. Production costs and recipes are not included.
+- `x4_factory_advisor(mode="terran", shipyard_tier="medium",
+  factory_sunlight="13%", energy_site_sunlight="714%")` computes an offline
+  Terran production chain, workforce, storage, mining and freight requirements.
+  Omit the energy site for local solar. Ship demand uses estimated class bills
+  of materials; use `shipyard_tier="none"` with `module_targets` or
+  `sell_per_hour` to size production independently of a shipyard.
+- Matching opportunity previews share a 12-second snapshot. Fleet execution
+  refreshes it. For batches and `execute=true`, pass a unique `operation_id`
+  and reuse it only on retries. Per-item outcomes are cached for the current
+  connection/save (500 entries). Inspect unconfirmed writes before retrying.
 - `x4_profit_report(window_minutes=60, top=10)` counts completed trades.
   Revenue is gross sales; net flow subtracts purchases; ROI is net flow
   divided by purchases, not return on fleet capital. Internal transfers are
@@ -216,12 +226,31 @@ trade amounts, unit prices, ownership flags and attacked object IDs.
   `macro` (or onboard ware), `x,y,z` and optional `amount` (default 1).
   `x4_ship_repair_resupply` with `action="equip"` adds counts by macro;
   `budget` caps the total in credits. If an error includes `build_task_id`,
-  inspect that task before retrying.
+  inspect that task before retrying. `verified` checks the task and its
+  associated `Equip` order, not delivery. For an idle ship with one existing
+  queued modification, pass the same ship and yard with `action="bind_equip"`
+  and no deployables. This neither buys another task nor transfers credits.
 - `x4_corp_diagnostics.failed_ships` includes subordinates with a reported
   default-order failure. `operations` in fleet and order results shows stored
   drones, recent failures and the skill ceiling for trade/mining. Actual
   range can be lower due to order settings or restrictions. A past failure
   alone does not establish that a ship is currently idle.
+
+## Station construction
+
+1. Use `x4_design_station_plan` with `modules=[{"macro":"...", "count":2}, ...]`.
+   Add docks and piers to the Terran advisor's `stations` lists. Explicit
+   coordinates pin modules. The layout checks hull boxes and approach corridors;
+   dimensions outside the calibrated Terran set are class estimates.
+2. With no other menu open, call `x4_station_project` with the imported
+   `plan_id`, `apply_plan=true`, and either an empty `station_id` or a
+   `sector_id`, position and the returned `recommended_plot_size` fields
+   (`size_x`, `size_y`, `size_z` in metres). The vanilla planner opens and
+   confirms automatically. `plan_status="applied"` indicates verified modules.
+3. Set `fund_build_storage` to a credit cap, separate from plot payment.
+   The transfer is limited to the current deficit and available player funds.
+   If `budget_pending`, query again with the station ID and a funding cap,
+   without reapplying the plan. Hire a builder separately when required.
 
 ## Protocol (NDJSON)
 

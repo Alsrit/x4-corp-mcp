@@ -3,7 +3,7 @@
   X4 Corp MCP - Mission Director companion.
 
   This script is intentionally additive: it does not patch vanilla MD or UI.
-  It only forwards a small, stable event envelope to Lua.  X4's
+  It forwards events and resolves typed build references for Equip. X4's
   raise_lua_event only carries scalars/components reliably, so the envelope
   is a pipe-delimited string:
 
@@ -66,6 +66,50 @@
             <do_if value="@$deal.buyer.isplayerowned or @$deal.seller.isplayerowned">
               <raise_lua_event name="'x4corp.evt'" param="'trade_completed|' + @$deal.ware.id + '|' + @$deal.buyer.idcode + '|' + @$deal.seller.idcode + '|' + @$deal.transferredamount + '|' + (@$deal.unitprice / 1Cr) + '|' + (if @$deal.buyer.isplayerowned and not @$deal.buyfree then 1 else 0) + '|' + (if @$deal.seller.isplayerowned and not @$deal.sellfree then 1 else 0)" />
             </do_if>
+          </actions>
+        </cue>
+
+        <cue name="X4Corp_Equip" instantiate="true" namespace="this">
+          <conditions>
+            <event_ui_triggered screen="'x4corp.equip'" control="'check'" />
+          </conditions>
+          <actions>
+            <set_value name="$Yard" exact="event.param3.{1}"/>
+            <set_value name="$Ship" exact="event.param3.{2}"/>
+            <set_value name="$Request" exact="event.param3.{3}"/>
+            <set_value name="$Bind" exact="event.param3.{4} == 1"/>
+            <set_value name="$Status" exact="'rejected'"/>
+            <set_value name="$Price" exact="0"/>
+            <set_value name="$Paid" exact="0"/>
+            <do_if value="@$Yard.exists and @$Ship.isclass.ship and @$Ship.isplayerowned and @$Ship.assignedpilot.exists">
+              <set_value name="$Matches" exact="[]"/>
+              <do_for_each name="$Task" in="$Yard.builds.queued">
+                <do_if value="$Task.isshipmodification and $Task.buildobject == $Ship">
+                  <append_to_list name="$Matches" exact="$Task"/>
+                </do_if>
+              </do_for_each>
+              <do_if value="$Matches.count == 1">
+                <set_value name="$Build" exact="$Matches.{1}"/>
+                <set_value name="$Price" exact="$Build.price / 1Cr"/>
+                <set_value name="$Paid" exact="$Build.transferredamount / 1Cr"/>
+                <set_value name="$Status" exact="'unbound'"/>
+                <do_for_each name="$Order" in="$Ship.orders">
+                  <do_if value="$Order.id == 'Equip' and $Order.build == $Build">
+                    <set_value name="$Status" exact="'linked'"/>
+                  </do_if>
+                </do_for_each>
+                <do_if value="$Bind and $Status == 'unbound' and not $Ship.orders.count and not $Ship.hasorderloop">
+                  <create_order object="$Ship" id="'Equip'" name="$Equip">
+                    <param name="build" value="$Build"/>
+                    <param name="internalorder" value="false"/>
+                  </create_order>
+                  <do_if value="@$Equip.exists and $Equip.build == $Build">
+                    <set_value name="$Status" exact="'bound'"/>
+                  </do_if>
+                </do_if>
+              </do_if>
+            </do_if>
+            <raise_lua_event name="'x4corp.equip.result'" param="$Request + '|' + $Status + '|' + $Price + '|' + $Paid"/>
           </actions>
         </cue>
 

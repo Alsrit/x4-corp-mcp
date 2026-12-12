@@ -35,6 +35,12 @@ local connected_at = nil
 local event_queue = {}
 local event_dropped = 0
 local request_queue = {}
+local pending = {}
+
+local function cancel_requests()
+    for _, result in pairs(pending) do pcall(result.finish) end
+    pending, request_queue = {}, {}
+end
 local last_logged_error = nil
 local last_logged_at = -100
 local last_error = ""
@@ -195,6 +201,7 @@ function M.on_event(_, param)
     else
         name, data = parse_md_event(param)
     end
+    if name == "game_loaded" then cancel_requests() end
     queue_event(name, data)
 end
 
@@ -225,7 +232,24 @@ local function dispatch_line(line)
     end
 end
 
+local function respond(id, result)
+    send_object({ type = "res", id = id, ok = result.ok ~= false, result = result })
+end
+
 local function process_requests()
+    -- Keep the RPC and its per-object lock until the UI/MD acknowledgement.
+    for id, result in pairs(pending) do
+        local ok, done = pcall(result.poll, now() - result.started)
+        if not ok or done then
+            pending[id] = nil
+            local closed, err = pcall(result.finish)
+            result.poll, result.finish, result.started = nil, nil, nil
+            if not ok or not closed then
+                result.ok, result.verified, result.error = false, false, tostring(not ok and done or err)
+            end
+            respond(id, result)
+        end
+    end
     local n = 0
     while #request_queue > 0 and n < M.max_requests_per_tick do
         local req = table.remove(request_queue, 1)
@@ -241,16 +265,16 @@ local function process_requests()
         elseif type(result) ~= "table" then
             result = { ok = true, result = result }
         end
-        send_object({
-            type = "res",
-            id = req.id,
-            ok = result.ok ~= false,
-            result = result,
-        })
+        if type(result.poll) == "function" then
+            result.started, pending[req.id] = now(), result
+        else
+            respond(req.id, result)
+        end
     end
 end
 
 local function schedule_reconnect(reason)
+    cancel_requests()
     if bridge then
         bridge.close()
         bridge = nil
@@ -426,6 +450,7 @@ end
 function M.stop()
     if not started then return true end
     started = false
+    cancel_requests()
     pcall(function()
         if type(UnregisterEvent) == "function" then
             UnregisterEvent("x4corp.evt", M.on_event)

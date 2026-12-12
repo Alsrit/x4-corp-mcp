@@ -5,6 +5,7 @@ from heapq import nlargest
 from math import ceil, dist, floor, inf
 
 from .analytics import number
+from .terran_economy import terran_economy_blueprint as terran_economy_blueprint
 
 
 def distances(graph, origin, limit=inf):

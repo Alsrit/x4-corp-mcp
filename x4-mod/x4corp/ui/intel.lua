@@ -569,12 +569,12 @@ function M.order_capabilities(params)
     if limit < 1 then limit = 100 end
     if limit > 300 then limit = 300 end
     local st = get_state()
-    if not st or not st.catalog then
+    if not st or not st.orders then
         return { ok = false, error = "X4CorpState catalog unavailable" }
     end
     local sid = to_64bit_id(ship_id)
-    local cat = st.catalog(500)
-    local all_orders = (cat.orders and cat.orders.items) or {}
+    local all_orders, err = st.orders(500)
+    if not all_orders then return { ok = false, error = err } end
     local selectable = {}
     for _, item in ipairs(all_orders) do
         if #selectable >= limit then break end

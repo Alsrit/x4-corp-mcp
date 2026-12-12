@@ -89,28 +89,33 @@ function M.get_build_tasks(params)
     local in_prog = params.in_progress == true
     local inc_upg = params.include_upgrade ~= false
 
-    local ok_n, n = call_c("GetNumBuildTasks", cid, bmid, in_prog, inc_upg)
-    n = ok_n and as_number(n) or 0
+    local count, read, args = "GetNumPlayerShipBuildTasks", "GetPlayerShipBuildTasks", { in_prog, inc_upg }
+    if params.container_id then
+        count, read, args = "GetNumBuildTasks", "GetBuildTasks", { cid, bmid, in_prog, inc_upg }
+    end
+    local ok_n, n = call_c(count, unpack(args))
+    if not ok_n then return { ok = false, error = tostring(n) } end
+    n = as_number(n) or 0
     local tasks = {}
     if n > 0 then
         local ok_a, buf = pcall(ffi.new, "BuildTaskInfo[?]", n)
-        if ok_a then
-            local ok_g, got = call_c("GetBuildTasks", buf, n, cid, bmid, in_prog, inc_upg)
-            got = ok_g and as_number(got) or 0
-            for i = 0, got - 1 do
-                local t = buf[i]
-                tasks[#tasks + 1] = {
-                    id = normalize_id(t.id),
-                    buildingcontainer = normalize_id(t.buildingcontainer),
-                    component = normalize_id(t.component),
-                    macro = cstr(t.macro),
-                    factionid = cstr(t.factionid),
-                    buildercomponent = normalize_id(t.buildercomponent),
-                    price = as_number(t.price),
-                    ismissingresources = t.ismissingresources == true,
-                    queueposition = as_number(t.queueposition),
-                }
-            end
+        if not ok_a then return { ok = false, error = tostring(buf) } end
+        local ok_g, got = call_c(read, buf, n, unpack(args))
+        if not ok_g then return { ok = false, error = tostring(got) } end
+        got = as_number(got) or 0
+        for i = 0, got - 1 do
+            local t = buf[i]
+            tasks[#tasks + 1] = {
+                id = normalize_id(t.id),
+                buildingcontainer = normalize_id(t.buildingcontainer),
+                component = normalize_id(t.component),
+                macro = cstr(t.macro),
+                factionid = cstr(t.factionid),
+                buildercomponent = normalize_id(t.buildercomponent),
+                price = as_number(t.price),
+                ismissingresources = t.ismissingresources == true,
+                queueposition = as_number(t.queueposition),
+            }
         end
     end
 
@@ -312,9 +317,25 @@ function M.import_construction_plan(params)
     if not filename or not plan_id then
         return { ok = false, error = "filename and plan_id are required" }
     end
-    local ok_i, err_i = call_c("ImportMapConstructionPlan", tostring(filename), tostring(plan_id))
+    local n = C.GetNumImportableConstructionPlans()
+    local buf = ffi.new("UIConstructionPlanInfo[?]", n)
+    local match
+    for i = 0, C.GetImportableConstructionPlans(buf, n) - 1 do
+        local file = cstr(buf[i].filename)
+        if file == filename or file .. ".xml" == filename then match = file; break end
+    end
+    if not match then return { ok = false, error = "plan not listed for import: " .. filename } end
+    for _, plan in ipairs(M.list_construction_plans().plans) do
+        if plan.id == plan_id then
+            return { ok = false, error = "plan ID already registered; use a new plan_id for a revised design" }
+        end
+    end
+    local ok_i, err_i = call_c("ImportMapConstructionPlan", match, tostring(plan_id))
     if not ok_i then
         return { ok = false, error = "ImportMapConstructionPlan failed: " .. tostring(err_i) }
+    end
+    if not C.IsConstructionPlanValid(plan_id, ffi.new("uint32_t[1]")) then
+        return { ok = false, error = "imported plan missing or invalid" }
     end
     return { ok = true, filename = filename, plan_id = plan_id }
 end
@@ -412,6 +433,120 @@ local function pay_project_plot(station, sector, result)
     pending_plot_debits[station_id] = nil
 end
 
+local planner_busy = false
+local planner_name = "StationConfigurationMenu"
+
+local function require_empty(station)
+    assert(C.GetNumStationModules(station, true, true) == 0
+        and C.GetNumPlannedStationModules(station, true) == 0, "apply_plan requires an empty station")
+end
+
+local function module_counts(station, map)
+    local n, buf, got
+    if map then
+        n = tonumber(C.GetNumBuildMapConstructionPlan(map, false))
+        buf = ffi.new("UIConstructionPlanEntry2[?]", n)
+        got = C.GetBuildMapConstructionPlan2(map, station, false, buf, n)
+    else
+        n = tonumber(C.GetNumPlannedStationModules(station, true))
+        buf = ffi.new("UIConstructionPlanEntry[?]", n)
+        got = C.GetPlannedStationModules(buf, n, station, true)
+    end
+    assert(tonumber(got) == n, "incomplete construction sequence")
+    local counts = {}
+    for i = 0, n - 1 do
+        local macro = cstr(buf[i].macroid)
+        counts[macro] = (counts[macro] or 0) + 1
+    end
+    return counts, n
+end
+
+local function same_modules(a, b)
+    for macro, count in pairs(a) do if b[macro] ~= count then return false end end
+    for macro in pairs(b) do if not a[macro] then return false end end
+    return true
+end
+
+local function fund_storage(result, storage, cap)
+    assert(GetComponentData(storage, "isplayerowned"), "build storage not owned")
+    local before = summarize_build_storage(storage)
+    local amount = math.max(0, math.floor(math.min(cap, before.budget_deficit, GetPlayerMoney())))
+    result.funded = 0
+    if amount > 0 then
+        result.funding_requested = amount
+        assert(TransferPlayerMoneyTo(amount, storage) ~= false, "build storage transfer failed")
+        result.build_storage = summarize_build_storage(storage)
+        result.funded = result.build_storage.money - before.money
+        assert(result.funded == amount, "build storage transfer not confirmed; inspect balance before retry")
+    else
+        result.build_storage = before
+    end
+end
+
+local function start_planner(result, station, storage, params, cap)
+    require_empty(station)
+    assert(result.plot and result.plot.paid, "plot payment not confirmed")
+    local menu = assert(Helper.getMenu(planner_name), "station configuration menu unavailable")
+    local phase, map, draft, committed_at = "opening"
+    local token = "x4corp:" .. result.station_id .. ":" .. tostring(result)
+    local args = { 0, 0, ConvertStringToLuaID(result.station_id), token }
+    local function owns_menu()
+        return menu.param and menu.param[4] == token and menu.container == station
+            and View.getMenu({ Helper = true }) == planner_name
+            and (not map or menu.holomap == map)
+    end
+    result.finish = function()
+        planner_busy = false
+        if phase ~= "budget" and owns_menu() then menu.closeMenu("back") end
+    end
+    result.poll = function(elapsed)
+        assert(elapsed < 20, "construction planner timeout: " .. phase)
+        if phase == "opening" then
+            if not owns_menu() or not menu.holomap or menu.holomap == 0 or not menu.moduletable then return end
+            require_empty(station)
+            assert(not menu.haschanges, "uncommitted changes in planner")
+            map = menu.holomap
+            menu.dropdownLoad(nil, params.plan_id)
+            phase = "loaded"
+            return
+        end
+        if phase ~= "budget" then
+            assert(owns_menu() and not menu.loadoutMode, "construction planner interrupted")
+        end
+        if phase == "loaded" then
+            require_empty(station)
+            assert(menu.currentCPID == params.plan_id, "construction plan changed")
+            draft, result.module_count = module_counts(station, map)
+            assert(next(draft) and (not params.expected_modules or same_modules(draft, params.expected_modules)),
+                   "draft does not match requested modules")
+            assert(menu.confirmModuleChangesActive(), "planner rejected draft; check geometry, plot and blueprints")
+            menu.buttonConfirm()
+            phase, result.plan_status = "confirming", "commit_sent"
+            return
+        end
+        if phase == "confirming" then
+            if menu.updatePlan or not C.CompareMapConstructionSequenceWithPlanned(map, station, false) then return end
+            if not same_modules(draft, module_counts(station)) then return end
+            menu.closeMenu("back")
+            phase, committed_at, result.plan_status = "budget", elapsed, "applied"
+        end
+        result.build_storage = summarize_build_storage(storage)
+        if cap > 0 then
+            if result.build_storage.wanted_money == 0 and elapsed - committed_at < 5 then return end
+            fund_storage(result, storage, cap)
+            if result.build_storage.wanted_money == 0 then result.budget_pending = true end
+        end
+        result.ok, result.verified = true, true
+        return true
+    end
+    result.plan_status, planner_busy = "pending", true
+    local opened, err = pcall(OpenMenu, planner_name, args, nil)
+    if not opened or err == false then
+        planner_busy, result.poll, result.finish = false, nil, nil
+        error("could not open construction planner: " .. tostring(err))
+    end
+end
+
 function M.station_project(params)
     params = params or {}
     local station_id, sector_id, plan_id = params.station_id, params.sector_id, params.plan_id
@@ -420,6 +555,20 @@ function M.station_project(params)
     end
     local station = station_id and to_64bit_id(station_id) or 0
     local result = { ok = false, station_id = normalize_id(station_id), plan_id = plan_id }
+    local cap = params.fund_build_storage or 0
+    if type(cap) ~= "number" or cap < 0 or cap >= 2^53 or cap % 1 ~= 0 then
+        return { ok = false, error = "invalid build storage budget" }
+    end
+    if params.apply_plan then
+        if not plan_id or not (station_id or sector_id) or planner_busy or not View
+                or View.hasMenu({ Helper = true }) then
+            return { ok = false, error = "apply_plan requires a plan, station or sector, and free UI" }
+        end
+        if station_id then
+            local empty, err = pcall(require_empty, station)
+            if not empty then result.error = tostring(err); return result end
+        end
+    end
     if plan_id then
         local ok, ready, plan = pcall(inspect_plan, plan_id, station)
         if not ok then
@@ -483,6 +632,16 @@ function M.station_project(params)
         result.error = tostring(pay_error)
     elseif not ok_summary then
         result.error = tostring(summary)
+    elseif params.apply_plan or cap > 0 then
+        local ok, err = pcall(function()
+            assert(result.build_storage, "build storage not available")
+            if params.apply_plan then
+                start_planner(result, station, storage_id, params, cap)
+            else
+                fund_storage(result, storage_id, cap)
+            end
+        end)
+        if not ok then result.ok, result.error = false, tostring(err) end
     end
     return result
 end
@@ -708,10 +867,11 @@ function M.buy_ship(params)
 
     local ok_crew, crew_tx = pcall(ffi.new, "CrewTransferInfo2")
     if not ok_crew then return { ok = false, error = tostring(crew_tx) } end
-    local ok_add_info, add_info = pcall(ffi.new, "AddBuildTask6Container")
+    local ok_add_info, add_info = pcall(ffi.new, "AddBuildTask6Container", { paintmodwareid = "" })
+    if not ok_add_info then return { ok = false, error = tostring(add_info) } end
     local ok_add, task_id = call_c(
         "AddBuildTask6",
-        syid, 0, macro, lo, owned and 0 or price, crew_tx, false, custom_name, ok_add_info and add_info or nil
+        syid, 0, macro, lo, owned and 0 or price, crew_tx, false, custom_name, add_info
     )
     -- keep reference alive across FFI call
     local _ = keep
@@ -741,7 +901,53 @@ function M.buy_ship(params)
     }
 end
 
+local equip_pending, equip_seq = {}, 0
+if RegisterEvent then
+    RegisterEvent("x4corp.equip.result", function(_, payload)
+        local id, status, price, paid = tostring(payload):match("^(%d+)|([^|]+)|([^|]+)|([^|]+)$")
+        local info = equip_pending[id]
+        if info then
+            info.equip_status, info.price, info.transferred_amount = status, tonumber(price), tonumber(paid)
+        end
+    end)
+end
+
+local function check_equip(ship, shipyard, task, info, bind)
+    info.verified, info.equip_status = false, "pending"
+    if not AddUITriggeredEvent or not RegisterEvent then
+        info.equip_status = "unconfirmed"
+        if bind then error("MD bridge unavailable") end
+        return
+    end
+    equip_seq = equip_seq + 1
+    local id = tostring(equip_seq)
+    equip_pending[id] = info
+    -- Vanilla modinstalled events pass LuaID components, not JSON numbers.
+    local sent, err = pcall(AddUITriggeredEvent, "x4corp.equip", "check", {
+        ConvertStringToLuaID(normalize_id(shipyard)), ConvertStringToLuaID(normalize_id(ship)), id, bind and 1 or 0,
+    })
+    if not sent then equip_pending[id] = nil; error(err) end
+    info.finish = function() equip_pending[id] = nil end
+    info.poll = function(elapsed)
+        if info.equip_status == "pending" then
+            if elapsed < 6 then return end
+            info.equip_status = "unconfirmed"
+        end
+        if info.equip_status == "bound" or info.equip_status == "linked" then
+            local live = C.GetBuildTaskInfo(task)
+            info.verified = live.id == task and live.component == ship and live.buildingcontainer == shipyard
+        end
+        if bind and not info.verified then error("could not verify Equip: " .. info.equip_status) end
+        return true
+    end
+end
+
 local function equip_deployables(ship, shipyard, requested, info)
+    local owned_ship, pilot = GetComponentData(ship, "isplayerowned", "assignedpilot")
+    if owned_ship == false or not pilot or normalize_id(pilot) == "0" then error("player ship with pilot required") end
+    local loop = ffi.new("bool[1]")
+    if call_c("GetOrderQueueFirstLoopIdx", ship, loop) and loop[0] == true then error("ship has an order loop") end
+    local bind = info.action == "bind_equip"
     local Helper = rawget(_G, "Helper")
     if not Helper or not Helper.callLoadoutFunction or not ffi or not C then
         error("Helper.callLoadoutFunction or ffi.C unavailable", 0)
@@ -751,6 +957,7 @@ local function equip_deployables(ship, shipyard, requested, info)
     end
     -- Pending upgrades are not yet reflected in onboard ammo. A second
     -- absolute loadout would overwrite the first and charge for it again.
+    local existing
     for _, in_progress in ipairs({ true, false }) do
         local count = C.GetNumBuildTasks(shipyard, 0, in_progress, true)
         if count > 0 then
@@ -759,12 +966,19 @@ local function equip_deployables(ship, shipyard, requested, info)
             for i = 0, got - 1 do
                 if tasks[i].component == ship then
                     info.build_task_id = normalize_id(tasks[i].id)
-                    error("ship already has a build task at this yard", 0)
+                    if not bind or existing or in_progress then
+                        error("ship already has a build task; use bind_equip only for a unique queued task", 0)
+                    end
+                    existing = tasks[i].id
                 end
             end
         end
     end
 
+    if bind then
+        if not existing then error("no queued task at this yard") end
+        return check_equip(ship, shipyard, existing, info, true)
+    end
     local offers = {}
     local count = C.GetNumAvailableEquipment(shipyard, "")
     if count > 0 then
@@ -819,8 +1033,9 @@ local function equip_deployables(ship, shipyard, requested, info)
         set_transferred = C.SetBuildTaskTransferredMoney
     end
 
+    local additional = ffi.new("AddBuildTask6Container", { paintmodwareid = "" })
     local btid = Helper.callLoadoutFunction({ deployable = deployables }, nil, function(loadout, crewtransfer)
-        return C.AddBuildTask6(shipyard, ship, "", loadout, price, crewtransfer, false, "", nil)
+        return C.AddBuildTask6(shipyard, ship, "", loadout, price, crewtransfer, false, "", additional)
     end, nil, "UILoadout2")
     local tid = normalize_id(btid)
     if not btid or not tid or tid == "0" then error("AddBuildTask6 rejected the upgrade", 0) end
@@ -841,6 +1056,7 @@ local function equip_deployables(ship, shipyard, requested, info)
         end
         info.payment = "recorded"
     end
+    check_equip(ship, shipyard, btid, info, false)
 end
 
 function M.ship_repair_resupply(params)
@@ -850,6 +1066,14 @@ function M.ship_repair_resupply(params)
     local action = tostring(params.action or "repair"):lower()
     if not ship_id or not shipyard_id or normalize_id(ship_id) == "0" or normalize_id(shipyard_id) == "0" then
         return { ok = false, error = "ship_id and shipyard_id are required" }
+    end
+    if action == "bind_equip" then
+        local info = { action = action, ship_id = ship_id, shipyard_id = shipyard_id,
+                       payment = "not_required", verified = false }
+        local ok, err = pcall(equip_deployables, to_64bit_id(ship_id), to_64bit_id(shipyard_id), nil, info)
+        info.ok = ok
+        if not ok then info.error = tostring(err) end
+        return info
     end
     if action == "equip" then
         local budget = tonumber(params.budget)
@@ -878,12 +1102,12 @@ function M.ship_repair_resupply(params)
             deployables = ammo,
         }
         local ok, err = pcall(equip_deployables, to_64bit_id(ship_id), to_64bit_id(shipyard_id), ammo, info)
-        info.ok, info.verified = ok, ok
+        info.ok, info.verified = ok, false
         if not ok then info.error = tostring(err) end
         return info
     end
     if action ~= "resupply" and action ~= "repair" then
-        return { ok = false, error = "action must be repair, resupply or equip" }
+        return { ok = false, error = "action must be repair, resupply, equip or bind_equip" }
     end
     local orders = rawget(_G, "X4CorpOrders")
     if not orders or not orders.give_order then

@@ -397,8 +397,5 @@ def brief_fingerprint(payload: dict[str, Any]) -> str:
         "counts": payload.get("counts"),
         "ships": payload.get("ships"),
         "stations": payload.get("stations"),
-        "events": payload.get("events"),
-        "alerts": payload.get("alerts"),
-        "pnl": payload.get("pnl"),
     }
-    return hashlib.sha256(compact_json(stable).encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(json.dumps(stable, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
