@@ -467,8 +467,418 @@ def build_server() -> MCPServer:
 
     @mcp.tool()
     async def x4_list_rules() -> dict[str, Any]:
-        """List counts of player trade rules, blacklists and fight rules."""
-        return await _call("list_rules", {}, timeout=15.0)
+        """List all player trade rules, blacklists and fight rules with details."""
+        return await _call("list_rules_detail", {}, timeout=15.0)
+
+    # ------------------------------------------------- Pack A: Rules & Intel
+    @mcp.tool()
+    async def x4_manage_trade_rule(
+        action: str,
+        name: str | None = None,
+        factions: list[str] | None = None,
+        is_whitelist: bool = False,
+        rule_id: int | None = None,
+        set_default_for: str | None = None,
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        """Create, update, remove or set default trade rules (action: create/update/remove/set_default)."""
+        act = action.lower().strip()
+        if act not in {"create", "update", "remove", "set_default"}:
+            raise ValueError("action must be create, update, remove or set_default")
+        payload: dict[str, Any] = {
+            "action": act,
+            "is_whitelist": bool(is_whitelist),
+            "enabled": bool(enabled),
+        }
+        if name is not None:
+            payload["name"] = name
+        if factions is not None:
+            payload["factions"] = list(factions)
+        if rule_id is not None:
+            payload["rule_id"] = int(rule_id)
+        if set_default_for is not None:
+            payload["set_default_for"] = set_default_for
+        return await _call("manage_trade_rule", payload, timeout=15.0)
+
+    @mcp.tool()
+    async def x4_manage_blacklist(
+        action: str,
+        name: str | None = None,
+        list_type: str = "sectortravel",
+        factions: list[str] | None = None,
+        macros: list[str] | None = None,
+        use_faction_whitelist: bool = False,
+        use_macro_whitelist: bool = False,
+        relation: str = "enemy",
+        hazardous: bool = True,
+        blacklist_id: int | None = None,
+        default_group: str = "civilian",
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        """Create, update, remove or set default sector/activity blacklists."""
+        act = action.lower().strip()
+        if act not in {"create", "update", "remove", "set_default"}:
+            raise ValueError("action must be create, update, remove or set_default")
+        payload: dict[str, Any] = {
+            "action": act,
+            "list_type": list_type,
+            "use_faction_whitelist": bool(use_faction_whitelist),
+            "use_macro_whitelist": bool(use_macro_whitelist),
+            "relation": relation,
+            "hazardous": bool(hazardous),
+            "default_group": default_group,
+            "enabled": bool(enabled),
+        }
+        if name is not None:
+            payload["name"] = name
+        if factions is not None:
+            payload["factions"] = list(factions)
+        if macros is not None:
+            payload["macros"] = list(macros)
+        if blacklist_id is not None:
+            payload["blacklist_id"] = int(blacklist_id)
+        return await _call("manage_blacklist", payload, timeout=15.0)
+
+    @mcp.tool()
+    async def x4_assign_object_rules(
+        object_id: str,
+        blacklist_id: int | None = None,
+        blacklist_type: str = "sectortravel",
+        fight_rule_id: int | None = None,
+        fight_rule_type: str = "attack",
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        """Assign or clear a blacklist and/or fight rule on a specific ship or station."""
+        payload: dict[str, Any] = {
+            "object_id": str(object_id).strip(),
+            "blacklist_type": blacklist_type,
+            "fight_rule_type": fight_rule_type,
+            "enabled": bool(enabled),
+        }
+        if blacklist_id is not None:
+            payload["blacklist_id"] = int(blacklist_id)
+        if fight_rule_id is not None:
+            payload["fight_rule_id"] = int(fight_rule_id)
+        return await _call("assign_object_rules", payload, timeout=15.0, object_id=object_id)
+
+    @mcp.tool()
+    async def x4_manage_responses(
+        signal_id: str = "pirateharass",
+        response: str | None = None,
+        ask: bool = False,
+        object_id: str | None = None,
+        purpose_id: str = "",
+    ) -> dict[str, Any]:
+        """Get or set global/per-ship default responses (attack, pirateharass, policeinterdiction, foundlockbox, foundabandonedship)."""
+        payload: dict[str, Any] = {
+            "signal_id": signal_id.strip(),
+            "ask": bool(ask),
+            "purpose_id": purpose_id.strip(),
+        }
+        if response is not None:
+            payload["response"] = response.strip()
+        if object_id is not None:
+            payload["object_id"] = str(object_id).strip()
+        return await _call("manage_responses", payload, timeout=15.0, object_id=object_id)
+
+    @mcp.tool()
+    async def x4_get_crew(object_id: str) -> dict[str, Any]:
+        """Inspect NPCs (pilot, manager, crew) and people capacity of a ship or station."""
+        return await _call("get_crew", {"object_id": str(object_id).strip()}, timeout=15.0)
+
+    @mcp.tool()
+    async def x4_get_logbook(limit: int = 30, start_idx: int = 1, category: str = "all") -> dict[str, Any]:
+        """Read entries from the player's in-game logbook (all/general/missions/news/alerts/upkeep/tips)."""
+        return await _call(
+            "get_logbook",
+            {"limit": max(1, min(int(limit), 200)), "start_idx": max(1, int(start_idx)), "category": category},
+            timeout=15.0,
+        )
+
+    @mcp.tool()
+    async def x4_get_sector_intel(sector_id: str) -> dict[str, Any]:
+        """Inspect a sector's owner, sunlight, population and discovered mineral/gas resource yields."""
+        return await _call("get_sector_intel", {"sector_id": str(sector_id).strip()}, timeout=15.0)
+
+    @mcp.tool()
+    async def x4_get_diplomacy() -> dict[str, Any]:
+        """List all known factions and player relations."""
+        return await _call("get_diplomacy", {}, timeout=15.0)
+
+    @mcp.tool()
+    async def x4_corp_diagnostics() -> dict[str, Any]:
+        """CEO audit: find idle ships, damaged ships, stations with zero funds and stations without a manager."""
+        return await _call("corp_diagnostics", {}, timeout=30.0)
+
+    # ------------------------------------------ Pack B: Shipyards & Building
+    @mcp.tool()
+    async def x4_get_build_tasks(
+        container_id: str | None = None,
+        in_progress: bool = False,
+        include_upgrade: bool = True,
+    ) -> dict[str, Any]:
+        """Inspect queued and in-progress ship/station build tasks."""
+        payload: dict[str, Any] = {
+            "in_progress": bool(in_progress),
+            "include_upgrade": bool(include_upgrade),
+        }
+        if container_id is not None:
+            payload["container_id"] = str(container_id).strip()
+        return await _call("get_build_tasks", payload, timeout=15.0)
+
+    @mcp.tool()
+    async def x4_list_construction_plans() -> dict[str, Any]:
+        """List all saved station construction plans (constructionplans.xml)."""
+        return await _call("list_construction_plans", {}, timeout=15.0)
+
+    @mcp.tool()
+    async def x4_list_loadouts(component_id: str | None = None, macro: str = "") -> dict[str, Any]:
+        """List saved ship/station loadouts (loadouts.xml) optionally filtered by component or macro."""
+        payload: dict[str, Any] = {"macro": macro.strip()}
+        if component_id is not None:
+            payload["component_id"] = str(component_id).strip()
+        return await _call("list_loadouts", payload, timeout=15.0)
+
+    @mcp.tool()
+    async def x4_sell_ship(ship_id: str, shipyard_id: str) -> dict[str, Any]:
+        """Sell a player ship at a shipyard/wharf."""
+        return await _call(
+            "sell_ship",
+            {"ship_id": str(ship_id).strip(), "shipyard_id": str(shipyard_id).strip()},
+            timeout=20.0,
+            object_id=ship_id,
+        )
+
+    @mcp.tool()
+    async def x4_station_module_control(
+        module_id: str,
+        pause: bool,
+        is_processing: bool = False,
+    ) -> dict[str, Any]:
+        """Pause or resume a station production or processing module."""
+        return await _call(
+            "station_module_control",
+            {"module_id": str(module_id).strip(), "pause": bool(pause), "is_processing": bool(is_processing)},
+            timeout=15.0,
+            object_id=module_id,
+        )
+
+    @mcp.tool()
+    async def x4_station_build_settings(
+        station_id: str,
+        build_method: str | None = None,
+        price_factor: float | None = None,
+    ) -> dict[str, Any]:
+        """Get or set a station/shipyard's build method (default/terran/closedloop) and build price factor."""
+        payload: dict[str, Any] = {"station_id": str(station_id).strip()}
+        if build_method is not None:
+            payload["build_method"] = build_method.strip()
+        if price_factor is not None:
+            payload["price_factor"] = float(price_factor)
+        return await _call("station_build_settings", payload, timeout=15.0, object_id=station_id)
+
+    @mcp.tool()
+    async def x4_remove_build_plot(station_id: str, remove_cargo: bool = False) -> dict[str, Any]:
+        """Remove an empty or planned station build plot."""
+        return await _call(
+            "remove_build_plot",
+            {"station_id": str(station_id).strip(), "remove_cargo": bool(remove_cargo)},
+            timeout=15.0,
+            object_id=station_id,
+        )
+
+    # ------------------------------ Pack C: Combat, Research & CEO Batch Ops
+    @mcp.tool()
+    async def x4_ship_set_turrets(
+        ship_id: str,
+        mode: str | None = None,
+        armed: bool | None = None,
+        scope: str = "all",
+    ) -> dict[str, Any]:
+        """Set turret firing mode (defend/attackenemies/attackfighters/attackcapitals/missiledefence/mining) and armed state."""
+        sc = scope.lower().strip()
+        if sc not in {"all", "missile", "non_missile"}:
+            raise ValueError("scope must be all, missile or non_missile")
+        payload: dict[str, Any] = {"ship_id": str(ship_id).strip(), "scope": sc}
+        if mode is not None:
+            payload["mode"] = mode.strip()
+        if armed is not None:
+            payload["armed"] = bool(armed)
+        return await _call("ship_set_turrets", payload, timeout=15.0, object_id=ship_id)
+
+    @mcp.tool()
+    async def x4_ship_set_drones(
+        ship_id: str,
+        drone_type: str | None = None,
+        mode: str | None = None,
+        armed: bool | None = None,
+    ) -> dict[str, Any]:
+        """Inspect or configure ship/station drone mode (defend/attackenemies/escort/collect/repair) and armed state."""
+        payload: dict[str, Any] = {"ship_id": str(ship_id).strip()}
+        if drone_type is not None:
+            payload["drone_type"] = drone_type.strip()
+        if mode is not None:
+            payload["mode"] = mode.strip()
+        if armed is not None:
+            payload["armed"] = bool(armed)
+        return await _call("ship_set_drones", payload, timeout=15.0, object_id=ship_id)
+
+    @mcp.tool()
+    async def x4_fleet_group_flags(
+        commander_id: str,
+        group: int,
+        attack_on_sight: bool | None = None,
+        dock_at_commander: bool | None = None,
+        reinforce_fleet: bool | None = None,
+        respond_to_distress: bool | None = None,
+        resupply_at_fleet: bool | None = None,
+    ) -> dict[str, Any]:
+        """Configure doctrine flags for a commander's subordinate group."""
+        payload: dict[str, Any] = {"commander_id": str(commander_id).strip(), "group": int(group)}
+        for k, v in (
+            ("attack_on_sight", attack_on_sight),
+            ("dock_at_commander", dock_at_commander),
+            ("reinforce_fleet", reinforce_fleet),
+            ("respond_to_distress", respond_to_distress),
+            ("resupply_at_fleet", resupply_at_fleet),
+        ):
+            if v is not None:
+                payload[k] = bool(v)
+        return await _call("fleet_group_flags", payload, timeout=15.0, object_id=commander_id)
+
+    @mcp.tool()
+    async def x4_research_manage(
+        action: str = "list",
+        ware_id: str | None = None,
+        research_module_id: str | None = None,
+    ) -> dict[str, Any]:
+        """List PHQ research technologies (action=list) or start researching a ware (action=start)."""
+        act = action.lower().strip()
+        if act not in {"list", "start"}:
+            raise ValueError("action must be list or start")
+        payload: dict[str, Any] = {"action": act}
+        if ware_id is not None:
+            payload["ware_id"] = ware_id.strip()
+        if research_module_id is not None:
+            payload["research_module_id"] = str(research_module_id).strip()
+        return await _call("research_manage", payload, timeout=15.0)
+
+    @mcp.tool()
+    async def x4_ship_deploy_object(
+        ship_id: str,
+        macro: str,
+        sector_id: str,
+        x: float = 0.0,
+        y: float = 0.0,
+        z: float = 0.0,
+    ) -> dict[str, Any]:
+        """Order a ship to deploy a satellite, resource probe, laser tower or mine at sector coordinates."""
+        return await _call(
+            "ship_deploy_object",
+            {
+                "ship_id": str(ship_id).strip(),
+                "macro": macro.strip(),
+                "sector_id": str(sector_id).strip(),
+                "x": float(x),
+                "y": float(y),
+                "z": float(z),
+            },
+            timeout=20.0,
+            object_id=ship_id,
+        )
+
+    @mcp.tool()
+    async def x4_batch_fleet_order(
+        ship_ids: list[str],
+        order_id: str,
+        params: dict[str, Any] | None = None,
+        is_default: bool = False,
+    ) -> dict[str, Any]:
+        """Issue the same order across multiple ships with per-ship serialization and read-after-write summary."""
+        results = []
+        succeeded = 0
+        for sid in ship_ids:
+            try:
+                res = await _call(
+                    "give_order",
+                    {
+                        "ship_id": str(sid).strip(),
+                        "order_id": order_id.strip(),
+                        "params": params or {},
+                        "is_default": bool(is_default),
+                        "enable": True,
+                    },
+                    timeout=20.0,
+                    object_id=sid,
+                )
+                ok = bool(isinstance(res, dict) and res.get("ok"))
+                if ok:
+                    succeeded += 1
+                results.append({"ship_id": sid, "ok": ok, "verified": res.get("verified") if isinstance(res, dict) else False})
+            except Exception as exc:  # noqa: BLE001
+                results.append({"ship_id": sid, "ok": False, "error": str(exc)})
+        return {"ok": succeeded == len(ship_ids), "total": len(ship_ids), "succeeded": succeeded, "results": results}
+
+    @mcp.tool()
+    async def x4_batch_rename(renames: dict[str, str]) -> dict[str, Any]:
+        """Batch rename ships/stations: maps object_id -> new_name with read-after-write verification."""
+        results = []
+        succeeded = 0
+        for oid, new_name in renames.items():
+            try:
+                res = await _call(
+                    "fleet_rename",
+                    {"object_id": str(oid).strip(), "name": str(new_name).strip()},
+                    timeout=15.0,
+                    object_id=oid,
+                )
+                ok = bool(isinstance(res, dict) and res.get("ok"))
+                if ok:
+                    succeeded += 1
+                results.append({"object_id": oid, "ok": ok, "name": res.get("name") if isinstance(res, dict) else None})
+            except Exception as exc:  # noqa: BLE001
+                results.append({"object_id": oid, "ok": False, "error": str(exc)})
+        return {"ok": succeeded == len(renames), "total": len(renames), "succeeded": succeeded, "results": results}
+
+    @mcp.tool()
+    async def x4_batch_station_policy(
+        station_ids: list[str],
+        ware: str,
+        buyable: bool | None = None,
+        sellable: bool | None = None,
+        buy_price: int | None = None,
+        sell_price: int | None = None,
+        trade_rule_id: int | None = None,
+        trade_rule_type: str = "buy",
+    ) -> dict[str, Any]:
+        """Apply a ware policy across multiple stations in one batch call."""
+        results = []
+        succeeded = 0
+        for stid in station_ids:
+            payload: dict[str, Any] = {
+                "station_id": str(stid).strip(),
+                "ware": ware.strip(),
+                "trade_rule_type": trade_rule_type.strip(),
+            }
+            if buyable is not None:
+                payload["buyable"] = bool(buyable)
+            if sellable is not None:
+                payload["sellable"] = bool(sellable)
+            if buy_price is not None:
+                payload["buy_price"] = int(buy_price)
+            if sell_price is not None:
+                payload["sell_price"] = int(sell_price)
+            if trade_rule_id is not None:
+                payload["trade_rule_id"] = int(trade_rule_id)
+            try:
+                res = await _call("station_set_ware_policy", payload, timeout=20.0, object_id=stid)
+                ok = bool(isinstance(res, dict) and res.get("ok"))
+                if ok:
+                    succeeded += 1
+                results.append({"station_id": stid, "ok": ok, "verified": res.get("verified") if isinstance(res, dict) else False})
+            except Exception as exc:  # noqa: BLE001
+                results.append({"station_id": stid, "ok": False, "error": str(exc)})
+        return {"ok": succeeded == len(station_ids), "total": len(station_ids), "succeeded": succeeded, "results": results}
 
     @mcp.tool()
     async def x4_eval(code: str) -> dict[str, Any]:

@@ -723,18 +723,13 @@ function M.handle(method, params)
     elseif method == "eval" then
         return M.eval(params and params.code)
     end
-    local orders = rawget(_G, "X4CorpOrders")
-    if type(orders) == "table" and type(orders.handle) == "function" then
-        local res = orders.handle(method, params)
-        if res ~= nil then
-            return res
-        end
-    end
-    local economy = rawget(_G, "X4CorpEconomy")
-    if type(economy) == "table" and type(economy.handle) == "function" then
-        local res = economy.handle(method, params)
-        if res ~= nil then
-            return res
+    for _, mod_name in ipairs({ "X4CorpOrders", "X4CorpEconomy", "X4CorpRules", "X4CorpIntel", "X4CorpConstruction", "X4CorpCombat" }) do
+        local sub = rawget(_G, mod_name)
+        if type(sub) == "table" and type(sub.handle) == "function" then
+            local res = sub.handle(method, params)
+            if res ~= nil then
+                return res
+            end
         end
     end
     return { ok = false, error = "unknown method: " .. tostring(method) }
