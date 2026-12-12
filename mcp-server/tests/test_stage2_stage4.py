@@ -63,9 +63,9 @@ async def test_stage2_and_stage4_tools_over_bridge(tmp_path) -> None:
         assert bridge.status()["connected"]
 
         mcp = srv.build_server()
-        # Verify all 45 tools are registered (Stage 1 + Stage 2 + Stage 4 + Packs A/B/C)
+        # Verify all 53 tools are registered (full 100% suite)
         tools = {t.name for t in await mcp.list_tools()}
-        assert len(tools) == 45
+        assert len(tools) == 53
         for expected in (
             "x4_ship_get_orders",
             "x4_ship_give_order",
@@ -84,6 +84,7 @@ async def test_stage2_and_stage4_tools_over_bridge(tmp_path) -> None:
             "x4_assign_object_rules",
             "x4_manage_responses",
             "x4_get_crew",
+            "x4_assign_crew_post",
             "x4_get_logbook",
             "x4_get_sector_intel",
             "x4_get_diplomacy",
@@ -91,10 +92,17 @@ async def test_stage2_and_stage4_tools_over_bridge(tmp_path) -> None:
             "x4_get_build_tasks",
             "x4_list_construction_plans",
             "x4_list_loadouts",
+            "x4_buy_ship",
+            "x4_ship_repair_resupply",
             "x4_sell_ship",
             "x4_station_module_control",
             "x4_station_build_settings",
+            "x4_create_build_plot",
+            "x4_extend_build_plot",
             "x4_remove_build_plot",
+            "x4_design_station_plan",
+            "x4_hire_builder",
+            "x4_get_build_storages",
             "x4_ship_set_turrets",
             "x4_ship_set_drones",
             "x4_fleet_group_flags",

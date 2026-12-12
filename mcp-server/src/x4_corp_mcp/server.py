@@ -21,6 +21,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 
 from . import mods as mods_parser
+from . import plans as plans_builder
 from .bridge import (
     BridgeError,
     BridgeNotConnected,
@@ -122,8 +123,10 @@ def build_server() -> MCPServer:
         name="x4-corp-mcp",
         version="0.1.0",
         instructions=(
-            "Read-only X4: Foundations corporation telemetry. The game must be "
-            "running with the x4corp extension and Protected UI Mode disabled."
+            "Full-control X4: Foundations 9.00+ corporation command server (read, write, "
+            "fleets, orders, shipyards, station construction, economy, rules, crew, research "
+            "and batch operations). The game must be running with the x4corp extension and "
+            "Protected UI Mode disabled."
         ),
         lifespan=lifespan,
     )
@@ -685,6 +688,165 @@ def build_server() -> MCPServer:
             {"station_id": str(station_id).strip(), "remove_cargo": bool(remove_cargo)},
             timeout=15.0,
             object_id=station_id,
+        )
+
+    @mcp.tool()
+    async def x4_buy_ship(
+        shipyard_id: str,
+        macro: str,
+        loadout_level: float = 0.5,
+        loadout_id: str | None = None,
+        custom_name: str = "",
+    ) -> dict[str, Any]:
+        """Order a new ship at a player or NPC shipyard/wharf using a preset level (0.0-1.0) or saved loadout_id."""
+        payload: dict[str, Any] = {
+            "shipyard_id": str(shipyard_id).strip(),
+            "macro": macro.strip(),
+            "loadout_level": max(0.0, min(1.0, float(loadout_level))),
+            "custom_name": custom_name.strip(),
+        }
+        if loadout_id:
+            payload["loadout_id"] = loadout_id.strip()
+        return await _call("buy_ship", payload, timeout=25.0, object_id=shipyard_id)
+
+    @mcp.tool()
+    async def x4_ship_repair_resupply(
+        ship_id: str,
+        shipyard_id: str,
+        action: str = "repair",
+    ) -> dict[str, Any]:
+        """Send a ship to a shipyard/wharf/equipment dock for repair or resupply (action: repair or resupply)."""
+        act = action.lower().strip()
+        if act not in {"repair", "resupply"}:
+            raise ValueError("action must be repair or resupply")
+        return await _call(
+            "ship_repair_resupply",
+            {"ship_id": str(ship_id).strip(), "shipyard_id": str(shipyard_id).strip(), "action": act},
+            timeout=20.0,
+            object_id=ship_id,
+        )
+
+    @mcp.tool()
+    async def x4_create_build_plot(
+        sector_id: str,
+        x: float = 0.0,
+        y: float = 0.0,
+        z: float = 0.0,
+        size_x: float = 4000.0,
+        size_y: float = 4000.0,
+        size_z: float = 4000.0,
+    ) -> dict[str, Any]:
+        """Reserve a new station build plot in a sector at the given coordinates and dimensions (in metres)."""
+        return await _call(
+            "create_build_plot",
+            {
+                "sector_id": str(sector_id).strip(),
+                "x": float(x),
+                "y": float(y),
+                "z": float(z),
+                "size_x": float(size_x),
+                "size_y": float(size_y),
+                "size_z": float(size_z),
+            },
+            timeout=20.0,
+        )
+
+    @mcp.tool()
+    async def x4_extend_build_plot(
+        station_id: str,
+        pos_x: float = 0.0,
+        pos_y: float = 0.0,
+        pos_z: float = 0.0,
+        neg_x: float = 0.0,
+        neg_y: float = 0.0,
+        neg_z: float = 0.0,
+        allow_reduction: bool = False,
+    ) -> dict[str, Any]:
+        """Expand (or optionally shrink) an existing station's build plot dimensions."""
+        return await _call(
+            "extend_build_plot",
+            {
+                "station_id": str(station_id).strip(),
+                "pos_x": float(pos_x),
+                "pos_y": float(pos_y),
+                "pos_z": float(pos_z),
+                "neg_x": float(neg_x),
+                "neg_y": float(neg_y),
+                "neg_z": float(neg_z),
+                "allow_reduction": bool(allow_reduction),
+            },
+            timeout=15.0,
+            object_id=station_id,
+        )
+
+    @mcp.tool()
+    async def x4_design_station_plan(
+        plan_id: str,
+        name: str,
+        modules: list[dict[str, Any]],
+        spacing: float = 450.0,
+        import_into_game: bool = True,
+    ) -> dict[str, Any]:
+        """Design a station construction plan XML from scratch (no existing plan needed) and optionally import it into X4.
+
+        Each module dict needs ``macro`` and optional ``x``, ``y``, ``z``, ``yaw``.
+        """
+        _, out_path = plans_builder.generate_station_plan_xml(
+            plan_id, name, modules, spacing=float(spacing)
+        )
+        imported = False
+        import_error = None
+        if import_into_game:
+            try:
+                res = await _call(
+                    "import_construction_plan",
+                    {"filename": out_path.name, "plan_id": plan_id.strip()},
+                    timeout=15.0,
+                )
+                imported = bool(isinstance(res, dict) and res.get("ok"))
+            except Exception as exc:  # noqa: BLE001
+                import_error = str(exc)
+        return {
+            "ok": True,
+            "plan_id": plan_id.strip(),
+            "name": name.strip(),
+            "module_count": len(modules),
+            "path": str(out_path),
+            "imported": imported,
+            "import_error": import_error,
+        }
+
+    @mcp.tool()
+    async def x4_hire_builder(builder_ship_id: str, station_id: str) -> dict[str, Any]:
+        """Assign a player or NPC builder ship to construct a station."""
+        return await _call(
+            "hire_builder",
+            {"builder_ship_id": str(builder_ship_id).strip(), "station_id": str(station_id).strip()},
+            timeout=20.0,
+            object_id=builder_ship_id,
+        )
+
+    @mcp.tool()
+    async def x4_get_build_storages(sector_id: str) -> dict[str, Any]:
+        """List player station build storages in a sector and their current credit balances."""
+        return await _call("get_build_storages", {"sector_id": str(sector_id).strip()}, timeout=15.0)
+
+    @mcp.tool()
+    async def x4_assign_crew_post(
+        target_id: str,
+        entity_id: str,
+        post_id: str = "manager",
+    ) -> dict[str, Any]:
+        """Assign an NPC entity to a control post on a station or ship (e.g. manager, aipilot, shiptradernpc)."""
+        return await _call(
+            "assign_crew_post",
+            {
+                "target_id": str(target_id).strip(),
+                "entity_id": str(entity_id).strip(),
+                "post_id": post_id.strip(),
+            },
+            timeout=15.0,
+            object_id=target_id,
         )
 
     # ------------------------------ Pack C: Combat, Research & CEO Batch Ops

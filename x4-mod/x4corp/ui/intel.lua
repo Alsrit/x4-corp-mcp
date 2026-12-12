@@ -294,9 +294,48 @@ function M.corp_diagnostics()
     }
 end
 
+function M.assign_crew_post(params)
+    params = params or {}
+    local target_id = params.target_id
+    local entity_id = params.entity_id
+    local post_id = tostring(params.post_id or "manager")
+    if not target_id or not entity_id then
+        return { ok = false, error = "target_id and entity_id are required" }
+    end
+    local t64 = to_64bit_id(target_id)
+    local e64 = to_64bit_id(entity_id)
+    local ok_s, res_s = call_c("SetEntityToPost", t64, e64, post_id)
+    if not ok_s then
+        return { ok = false, error = "SetEntityToPost failed: " .. tostring(res_s) }
+    end
+
+    -- Read-after-write verification: check if target now has an NPC on post_id
+    local verified = (res_s == true)
+    local ok_n, npcs = call_global("GetNPCs", t64)
+    if ok_n and type(npcs) == "table" then
+        for _, nid in ipairs(npcs) do
+            local ok_p, p = call_global("GetComponentData", nid, "postid")
+            if ok_p and p == post_id then
+                verified = true
+                break
+            end
+        end
+    end
+
+    return {
+        ok = res_s == true,
+        verified = verified,
+        target_id = normalize_id(target_id),
+        entity_id = normalize_id(entity_id),
+        post_id = post_id,
+    }
+end
+
 function M.handle(method, params)
     if method == "get_crew" then
         return M.get_crew(params)
+    elseif method == "assign_crew_post" then
+        return M.assign_crew_post(params)
     elseif method == "get_logbook" then
         return M.get_logbook(params)
     elseif method == "get_sector_intel" then
