@@ -355,7 +355,7 @@ class X4BridgeServer:
         duration = time.monotonic() - started
         ok = bool(msg.get("ok", True))
         result = msg.get("result")
-        error = msg.get("error")
+        error = msg.get("error") or (result.get("error") if isinstance(result, dict) else None)
         await self._audit(
             {
                 "event": "request",

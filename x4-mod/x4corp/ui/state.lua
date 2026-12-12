@@ -723,6 +723,20 @@ function M.handle(method, params)
     elseif method == "eval" then
         return M.eval(params and params.code)
     end
+    local orders = rawget(_G, "X4CorpOrders")
+    if type(orders) == "table" and type(orders.handle) == "function" then
+        local res = orders.handle(method, params)
+        if res ~= nil then
+            return res
+        end
+    end
+    local economy = rawget(_G, "X4CorpEconomy")
+    if type(economy) == "table" and type(economy.handle) == "function" then
+        local res = economy.handle(method, params)
+        if res ~= nil then
+            return res
+        end
+    end
     return { ok = false, error = "unknown method: " .. tostring(method) }
 end
 

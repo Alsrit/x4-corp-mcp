@@ -3,6 +3,8 @@
   <environment type="menus">
     <file name="ui/json.lua" />
     <file name="ui/state.lua" />
+    <file name="ui/orders.lua" />
+    <file name="ui/economy.lua" />
     <file name="ui/transport.lua" />
     <file name="ui/x4corp.lua" />
   </environment>
