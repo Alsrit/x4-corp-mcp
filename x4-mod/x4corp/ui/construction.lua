@@ -262,8 +262,9 @@ function M.create_build_plot(params)
         end
     end
     local faction = tostring(params.faction_id or "player")
+    local module_set = tostring(params.module_set or "factory")
 
-    local ok_r, stid = call_c("ReserveBuildPlot", to_64bit_id(sector_id), faction, "", loc, sx, sy, sz)
+    local ok_r, stid = call_c("ReserveBuildPlot", to_64bit_id(sector_id), faction, module_set, loc, sx, sy, sz)
     if not ok_r then
         return { ok = false, error = "ReserveBuildPlot failed: " .. tostring(stid) }
     end
@@ -707,9 +708,10 @@ function M.buy_ship(params)
 
     local ok_crew, crew_tx = pcall(ffi.new, "CrewTransferInfo2")
     if not ok_crew then return { ok = false, error = tostring(crew_tx) } end
+    local ok_add_info, add_info = pcall(ffi.new, "AddBuildTask6Container")
     local ok_add, task_id = call_c(
         "AddBuildTask6",
-        syid, 0, macro, lo, owned and 0 or price, crew_tx, false, custom_name, nil
+        syid, 0, macro, lo, owned and 0 or price, crew_tx, false, custom_name, ok_add_info and add_info or nil
     )
     -- keep reference alive across FFI call
     local _ = keep
@@ -717,6 +719,15 @@ function M.buy_ship(params)
         return { ok = false, error = "AddBuildTask6 failed: " .. tostring(task_id) }
     end
     local tid = normalize_id(task_id)
+    local paid_ok = true
+    if tid and tid ~= "0" and not owned and (as_number(price) or 0) > 0 then
+        local ok_pay, paid = call_global("TransferPlayerMoneyTo", tonumber(price), ConvertStringToLuaID(normalize_id(shipyard_id)))
+        if ok_pay and paid ~= false then
+            pcall(call_c, "SetBuildTaskTransferredMoney", task_id, price)
+        else
+            paid_ok = false
+        end
+    end
     return {
         ok = tid ~= nil and tid ~= "0",
         verified = tid ~= nil and tid ~= "0",
@@ -724,6 +735,7 @@ function M.buy_ship(params)
         shipyard_id = normalize_id(shipyard_id),
         macro = macro,
         estimated_price = as_number(price),
+        paid = paid_ok,
         loadout_id = loadout_id,
         loadout_level = level,
     }
