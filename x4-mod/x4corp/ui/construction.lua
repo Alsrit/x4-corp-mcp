@@ -547,6 +547,19 @@ local function start_planner(result, station, storage, params, cap)
     end
 end
 
+local function has_blocking_menu()
+    if type(View) ~= "table" then return true end
+    if type(View.menus) == "table" then
+        for _, m in ipairs(View.menus) do
+            if type(m) == "table" and m.type == "Helper" and m.name ~= "TopLevelMenu" then
+                return true
+            end
+        end
+        return false
+    end
+    return View.hasMenu and View.hasMenu({ Helper = true }) or false
+end
+
 function M.station_project(params)
     params = params or {}
     local station_id, sector_id, plan_id = params.station_id, params.sector_id, params.plan_id
@@ -560,8 +573,7 @@ function M.station_project(params)
         return { ok = false, error = "invalid build storage budget" }
     end
     if params.apply_plan then
-        if not plan_id or not (station_id or sector_id) or planner_busy or not View
-                or View.hasMenu({ Helper = true }) then
+        if not plan_id or not (station_id or sector_id) or planner_busy or has_blocking_menu() then
             return { ok = false, error = "apply_plan requires a plan, station or sector, and free UI" }
         end
         if station_id then
