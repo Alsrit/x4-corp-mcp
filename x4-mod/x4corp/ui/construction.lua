@@ -490,9 +490,18 @@ local function start_planner(result, station, storage, params, cap)
     local phase, map, draft, committed_at = "opening"
     local token = "x4corp:" .. result.station_id .. ":" .. tostring(result)
     local args = { 0, 0, ConvertStringToLuaID(result.station_id), token }
+    local function planner_open()
+        if type(View) == "table" and type(View.menus) == "table" then
+            for _, m in ipairs(View.menus) do
+                if type(m) == "table" and m.name == planner_name then return true end
+            end
+            return false
+        end
+        return View.getMenu({ Helper = true }) == planner_name
+    end
     local function owns_menu()
         return menu.param and menu.param[4] == token and menu.container == station
-            and View.getMenu({ Helper = true }) == planner_name
+            and planner_open()
             and (not map or menu.holomap == map)
     end
     result.finish = function()
@@ -502,7 +511,7 @@ local function start_planner(result, station, storage, params, cap)
     result.poll = function(elapsed)
         assert(elapsed < 20, "construction planner timeout: " .. phase)
         if phase == "opening" then
-            if not owns_menu() or not menu.holomap or menu.holomap == 0 or not menu.moduletable then return end
+            if not owns_menu() or not menu.holomap or menu.holomap == 0 then return end
             require_empty(station)
             assert(not menu.haschanges, "uncommitted changes in planner")
             map = menu.holomap
@@ -540,7 +549,14 @@ local function start_planner(result, station, storage, params, cap)
         return true
     end
     result.plan_status, planner_busy = "pending", true
-    local opened, err = pcall(OpenMenu, planner_name, args, nil)
+    local top = Helper.getMenu and Helper.getMenu("TopLevelMenu")
+    local opened, err = pcall(function()
+        if top and Helper.closeMenuAndOpenNewMenu then
+            Helper.closeMenuAndOpenNewMenu(top, planner_name, args)
+            return true
+        end
+        return OpenMenu(planner_name, args, nil)
+    end)
     if not opened or err == false then
         planner_busy, result.poll, result.finish = false, nil, nil
         error("could not open construction planner: " .. tostring(err))
