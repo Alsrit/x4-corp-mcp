@@ -143,3 +143,90 @@ function C.GetOrders3(buf) buf[0]={orderdef="Flee"}; return 1 end
 assert(read("civilian_flee",{idcode="AAA"}).status=="ineligible")
 assert(read("civilian_flee",{idcode="BBB"}).status=="Flee")
 assert(read("civilian_flee",{idcode="BBB"}).status=="already fleeing" and orders==1)
+
+-- Autopilot wire data, including a directed known gate and macro storage tags.
+orders = 0
+data["1"].sectorid, data["2"].sectorid, data["3"].sectorid = "9", "10", "9"
+data["1"].macro, data["2"].macro = "trader", "miner"
+data["2"].classid, data["3"].isplayerowned = "ship_l", true
+data["5"].skills = {{name="piloting",value=9}}
+function C.IsKnownToPlayer() return true end
+function C.GetNumStoredUnits() return 0 end
+function C.IsComponentClass(id, class) return class == "ship" and id == "1" or data[id].classid == class end
+local scouts = read("scout_snapshot", {action="satellites",sector_id="9",ship_ids={"1","2"}})
+assert(scouts.graph["9"][1]=="10" and scouts.ships[2].sector_id=="10" and scouts.ships[1].position.z==40)
+function GetMacroData(macro, key)
+    assert(key=="storagetags")
+    return macro=="miner" and {liquid=true} or {container=true}
+end
+function GetWareData(_,key) assert(key=="transport"); return "solid" end
+function C.IsOrderSelectableFor(id) return id~="TradeRoutine" end
+local miner = read("opportunity_snapshot",{mode="mining",role="mine",wares={},known_only=true}).ships[1]
+assert(miner.cargo=="liquid" and miner.class=="ship_l" and miner.operations.pilot_stars==3)
+data["1"].primarypurpose="trade"
+local trade = read("opportunity_snapshot",{mode="trade",role="trade",wares={},known_only=true})
+assert(trade.ships[1].cargo=="container" and trade.ships[1].trade_order=="TradeRoutine_Advanced")
+assert(trade.transport.ore=="solid")
+
+-- Real queued ProtectPosition and planned defaults with vanilla parameter semantics.
+local draft, default, queued, defs = nil, "Wait", nil, {}
+function C.CreateOrder(_, id, isdefault)
+    if isdefault then
+        draft=id
+        defs={{name="warebasket",type="list",value={"ore","ice"}},{name="range",type="sector"},
+              {name="maxbuy",type="number"},{name="maxsell",type="number"}}
+        return 0
+    end
+    queued={orderdef=id,enabled=false}
+    defs={{name="destination",type="position"},{name="timeout",type="time"}}
+    return 1
+end
+function C.GetPlannedDefaultOrder(buf) buf[0].orderdef=draft; return true end
+function C.GetDefaultOrder(buf) buf[0].orderdef=default; return true end
+function C.ResetOrderLoop() end
+function C.EnablePlannedDefaultOrder(_,check) if not check then default=draft end; return true end
+function C.GetNumOrders() return queued and 1 or 0 end
+function C.GetOrders3(buf) buf[0]=queued; return 1 end
+function C.EnableOrder() queued.enabled=true end
+function GetOrderParams() return defs end
+function RemoveOrderListParam(_,idx,i,n)
+    assert(idx=="planneddefault" and n==#defs[i].value)
+    table.remove(defs[i].value,n)
+end
+function SetOrderParam(_,idx,i,sub,value)
+    if defs[i].type=="list" then
+        assert(not sub and type(value)=="string")
+        table.insert(defs[i].value,value)
+    else defs[i].value=value end
+end
+local qrf={commander_id="1",idcode="AAA"}
+assert(read("qrf_protect",qrf).status=="ineligible" and not queued)
+qrf.idcode="CCC"
+data["3"].isplayerowned=false
+assert(read("qrf_protect",qrf).status=="target unavailable")
+data["3"].isplayerowned=true
+assert(read("qrf_protect",qrf).status=="ProtectPosition")
+assert(defs[1].value[1]=="9" and defs[1].value[2][3]==40 and defs[2].value==120)
+assert(read("qrf_protect",qrf).status=="busy")
+local deploy={ship_id="2",order_id="MiningRoutine_Advanced",is_default=true,auto_deploy=true,only_idle=true,
+    params={range="10",warebasket={"helium"},maxbuy=0,maxsell=1}}
+assert(not state.handle("give_order",deploy).ok)
+queued=nil
+assert(read("give_order",deploy).verified and default==deploy.order_id)
+assert(#defs[1].value==1 and defs[1].value[1]=="helium" and defs[2].value=="10" and defs[4].value==1)
+
+dofile("economy.lua")
+local cash=1000
+function GetAccountData(id) return data[id].money end
+function GetPlayerMoney() return cash end
+function TransferPlayerMoneyTo(amount,id) cash=cash-amount; data[id].money=data[id].money+amount end
+function TransferMoneyToPlayer(amount,id) TransferPlayerMoneyTo(-amount,id) end
+local tx={station_id="3",amount=101,direction="to_station",min_player_reserve=900,target=150}
+assert(not state.handle("station_transfer_funds",tx).ok and cash==1000)
+tx.amount=100
+assert(read("station_transfer_funds",tx).verified and cash==900)
+tx.direction="to_player"
+tx.target=100
+assert(not state.handle("station_transfer_funds",tx).ok and cash==900)
+tx.amount=20
+assert(read("station_transfer_funds",tx).verified and cash==920)

@@ -162,6 +162,7 @@ def build_server(profile: str | None = None) -> MCPServer:
         bridge = X4BridgeServer(
             host=BRIDGE_HOST,
             port=BRIDGE_PORT,
+            analytics_path=os.environ.get("X4CORP_ANALYTICS_PATH", "~/.local/state/x4-corp-mcp/analytics.json"),
             audit_path=AUDIT_PATH,
             max_line_bytes=8 * 1024 * 1024,  # native X4B_MAX_TX, including market snapshots
         )
@@ -272,13 +273,16 @@ def build_server(profile: str | None = None) -> MCPServer:
     async def x4_watchdog_config(
         enabled: bool | None = None, auto_flee_civilians: bool | None = None,
         idle_threshold_minutes: int | None = None, low_budget_ratio: float | None = None,
+        qrf_commander_id: str | None = None,
     ) -> dict[str, Any]:
-        """Read alerts or update session monitoring. Automatic civilian Flee is opt-in."""
+        """Read or update monitoring. Opt into Flee or QRF ProtectPosition; empty commander ID disables QRF."""
         if idle_threshold_minutes is not None and not 1 <= idle_threshold_minutes <= 43200:
             raise ToolError("idle_threshold_minutes must be 1..43200")
         if low_budget_ratio is not None and not 0 <= low_budget_ratio <= 1:
             raise ToolError("low_budget_ratio must be 0..1")
         watch = get_bridge().watchdog
+        if qrf_commander_id is not None:
+            watch.set_commander(_component_id(qrf_commander_id, "qrf_commander_id") if qrf_commander_id else None)
         changes = dict(enabled=enabled, auto_flee_civilians=auto_flee_civilians,
                        idle_threshold_minutes=idle_threshold_minutes, low_budget_ratio=low_budget_ratio)
         watch.config.update({k: v for k, v in changes.items() if v is not None})
@@ -286,8 +290,89 @@ def build_server(profile: str | None = None) -> MCPServer:
             watch.reset()
         elif auto_flee_civilians is False:
             for task in watch.tasks:
-                task.cancel()
+                if task is not watch.qrf_task:
+                    task.cancel()
         return {**watch.config, "alerts": watch.alerts(25)}
+
+    treasury_lock = asyncio.Lock()
+
+    @mcp.tool()
+    async def x4_treasury_rebalance(
+        target_ratio: float = 1.0, sweep_above_ratio: float = 1.5,
+        min_player_reserve: float = 1_000_000.0, execute: bool = False,
+    ) -> dict[str, Any]:
+        """Preview sweeps then poorest-first station funding. execute=true transfers whole credits."""
+        if not (0 < target_ratio <= sweep_above_ratio < math.inf and 0 <= min_player_reserve < math.inf):
+            raise ToolError("require finite 0 < target_ratio <= sweep_above_ratio and nonnegative reserve")
+        async with treasury_lock:
+            snap = await _call("monitor_snapshot", timeout=30)
+            result = strategy.treasury_rebalance(snap, target_ratio, sweep_above_ratio, min_player_reserve)
+            result["execute"] = execute
+            if execute:
+                targets = {r["station_id"]: r.get("target") for r in result["stations"]}
+                cash = result["player_balance"]
+                for item in result["plan"]:
+                    sid = item["station_id"]
+                    sweep = item["direction"] == "to_player"
+                    if not sweep and cash - item["amount"] < min_player_reserve:
+                        item.update(verified=False, error="insufficient confirmed funds")
+                        continue
+                    try:
+                        res = await _call("station_transfer_funds", {
+                            **item, "target": targets[sid], "min_player_reserve": min_player_reserve,
+                        }, 20, object_id=sid)
+                        item["verified"] = res.get("verified", False)
+                        if item["verified"]:
+                            delta = item["amount"] if sweep else -item["amount"]
+                            cash = res.get("after", {}).get("player", cash + delta)
+                        else:
+                            item["error"] = res.get("error", "unconfirmed transfer")
+                    except (ToolError, RuntimeError) as exc:
+                        item.update(verified=False, error=str(exc))
+            return result
+
+    @mcp.tool()
+    async def x4_auto_deploy_fleet(
+        role: str = "mine", max_jumps: int = 1, only_idle: bool = True,
+        ship_ids: list[str] | None = None, execute: bool = False,
+    ) -> dict[str, Any]:
+        """Plan independent miners or traders on known routes. execute=true changes default behaviours."""
+        if role not in ("mine", "trade") or not 0 <= max_jumps <= 100:
+            raise ToolError("use mine/trade and max_jumps 0..100")
+        if ship_ids is not None:
+            ship_ids = [_component_id(i, "ship_id") for i in ship_ids]
+        wares = [w for group in strategy.MINER_WARES.values() for w in group] if role == "mine" else []
+        snap = await _call("opportunity_snapshot", dict(role=role, known_only=True, wares=wares,
+                           mode="mining" if role == "mine" else "trade"), 45)
+        if "ships" not in snap:
+            raise ToolError("update the x4corp UI extension for fleet deployment")
+        result = strategy.auto_deploy_fleet(snap, role, max_jumps, only_idle, ship_ids)
+        result["execute"] = execute
+        if execute:
+            for item in result["plan"]:
+                sid = item["ship_id"]
+                try:
+                    res = await _call("give_order", dict(ship_id=sid, order_id=item["order_id"],
+                                      params=item["params"], is_default=True, enable=True,
+                                      auto_deploy=True, only_idle=only_idle), 20, object_id=sid)
+                    item["verified"] = res.get("verified", False)
+                    if not item["verified"]:
+                        item["error"] = res.get("error", "unconfirmed order")
+                except (ToolError, RuntimeError) as exc:
+                    item.update(verified=False, error=str(exc))
+        return result
+
+    @mcp.tool()
+    async def x4_factory_advisor(
+        sector_id: str | None = None, max_jumps: int = 3, wares: list[str] | None = None, top: int = 8,
+    ) -> dict[str, Any]:
+        """Rank unmet demand in known markets globally or within a sector radius; suggest buyer hubs."""
+        if not 0 <= max_jumps <= 100 or not 1 <= top <= 100:
+            raise ToolError("max_jumps must be 0..100 and top 1..100")
+        if sector_id is not None:
+            sector_id = _component_id(sector_id, "sector_id")
+        snap = await _call("opportunity_snapshot", dict(mode="trade", wares=wares or [], known_only=True), 45)
+        return strategy.factory_advisor(snap, sector_id, max_jumps, wares, top)
 
     @mcp.tool()
     async def x4_find_opportunities(

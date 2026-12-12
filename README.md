@@ -2,7 +2,7 @@
 
 MCP server and in-game bridge for **X4: Foundations 9.00+**. Start with
 `x4_brief`, then inspect or manage fleets, stations, personnel and markets by
-ID. The full profile exposes **65 tools**; `X4CORP_PROFILE=core` keeps the
+ID. The full profile exposes **68 tools**; `X4CORP_PROFILE=core` keeps the
 16-tool subset. Orders and economic writes use per-object queues.
 
 ## Status
@@ -127,6 +127,25 @@ uv run x4-corp-mcp
 
 ### Planning and monitoring (full profile)
 
+- `x4_treasury_rebalance(target_ratio=1.0, sweep_above_ratio=1.5,
+  min_player_reserve=1000000)` previews whole-credit transfers. Stations
+  above 150% of budget return their surplus down to 100%, then the lowest
+  balance/budget ratios receive funding first. Missing or nonpositive budgets
+  are skipped. `expected_player_balance` is a forecast. With `execute=true`,
+  inspect `plan[].verified` and `error`: a failed sweep cannot fund top-ups.
+- `x4_auto_deploy_fleet(role="mine", max_jumps=1, only_idle=true)` previews
+  default orders for independent AI ships. Optionally restrict `ship_ids`.
+  Solid and liquid miners rotate through compatible resources with buyers.
+  Below three stars, `MiningRoutine_Basic` needs local demand; advanced
+  miners and container traders can sell up to the pilot's jump limit.
+  `role="trade"` uses `TradeRoutine` if selectable or the vanilla player
+  wrapper `TradeRoutine_Advanced`. Review `skipped` and `warnings` before
+  passing `execute=true`. Each order is verified independently.
+- `x4_factory_advisor(sector_id=None, max_jumps=3, wares=None, top=8)`
+  ranks positive deficits (`deficit_index` = buy units minus sell units)
+  across known markets, or within the specified gate radius. Prices are
+  demand-weighted; the demand/supply ratio is null for zero supply. Hubs
+  are ranked by local demand. Production costs and recipes are not included.
 - `x4_profit_report(window_minutes=60, top=10)` counts completed trades.
   Revenue is gross sales; net flow subtracts purchases; ROI is net flow
   divided by purchases, not return on fleet capital. Internal transfers are
@@ -134,8 +153,12 @@ uv run x4-corp-mcp
   uses elapsed time between the first and last balance samples (including
   non-trade spending). Missing rates are null. `by_object` uses MD idcodes;
   zero/nonpositive earners use fleet IDs. Legacy events count as `unpriced`.
-  Buffers hold 20,000 trades and 4,096 balance samples in memory, reset on
-  game load/server restart. Time is host time, not SETA time.
+  `trend` reports net Cr/hour over 15 and 60 minutes and the elapsed session
+  (host time, not SETA). A game load starts a new session. Server restarts
+  retain session totals, up to 20,000 trades and 4,096 balance samples in
+  `~/.local/state/x4-corp-mcp/analytics.json`. Set `X4CORP_ANALYTICS_PATH`
+  to override the file or to an empty string to disable persistence.
+  Writes are atomic, throttled to ten seconds and flushed at shutdown.
 - `x4_find_opportunities(mode="all", wares=["ore"], max_jumps=2)` scans
   discovered resources and station offers once. `mining` and `trade` rank
   potential proceeds or margin divided by `1 + jumps` over active gate links.
@@ -148,7 +171,8 @@ uv run x4-corp-mcp
   within ±100 km of sector centre at y=0, skipping points within 3 km of
   existing probes. Both use the player's sector by default and subtract
   queued reservations. `gates` searches all known sectors by default and
-  sends one free ship per unknown exit. Check `unassigned` and each order's
+  sends one free ship per unknown exit. Local scouts are preferred by
+  distance, then remote scouts by known gate hops. Check `unassigned` and each order's
   `verified` flag; a failed write stops the batch without undoing prior orders.
 - `x4_find_best_crew(role="manager", min_stars=3)` ranks management,
   piloting, engineering or boarding (morale breaks ties) for `manager`,
@@ -167,7 +191,11 @@ uv run x4-corp-mcp
   also update observations. Empty queues with a wait default or failed
   behaviour count as idle. `auto_flee_civilians=true` opts into priority
   `Flee` orders for attacked AI miners/traders (one attempt per idcode per
-  minute, existing Flee orders skipped). Settings last for the server session.
+  minute, existing Flee orders skipped). Set `qrf_commander_id` to a ship
+  component ID to dispatch a piloted, unoccupied commander with an empty
+  queue to protect the attacked player's ship or station position for 120 s.
+  Self-targets are excluded; cooldown is 120 host seconds. QRF starts off;
+  pass `qrf_commander_id=""` to turn it off. Settings last for the server session.
 
 Update **both** `ui/*.lua` and `md/x4corp_md.xml` in the extension and
 restart the MCP server and game after upgrading. The MD companion supplies
@@ -214,7 +242,7 @@ Python → Lua:
 
 Methods include `ping`, `status`, `catalog`, `empire_overview`, `list_fleets`,
 `list_stations`, `monitor_snapshot`, `scout_snapshot`, `opportunity_snapshot`,
-`best_crew`, `blueprint_snapshot`, `civilian_flee` and `eval`.
+`best_crew`, `blueprint_snapshot`, `civilian_flee`, `qrf_protect` and `eval`.
 Unknown methods return `{"ok":false,"error":...}`.
 `ticking` is derived from heartbeat freshness, so a minimised/paused UI is
 reported honestly while TCP may remain open.
@@ -224,12 +252,19 @@ string (`object_destroyed|<idcode>`, `trade_completed|ware|buyer|seller|amount|u
 etc.), because X4 does not reliably pass Lua tables through that channel. The
 Lua transport parses the string into the `evt.data` object shown above.
 
-## Tests
+## Tests and deployment
 
 ```bash
 make -C bridge-native test
-cd mcp-server && uv run pytest
+make check-lua  # luajit -bl for every extension UI module
+make test       # check-lua, full pytest suite, git diff --check
+make deploy     # copy and byte-compare UI Lua and MD XML in an installed mod
 ```
+
+The root Makefile uses `mcp-server/.venv/bin/pytest` when available.
+`make deploy` defaults to `~/Games/SteamLibrary/steamapps/common/X4 Foundations/extensions/x4corp`.
+Override with `make deploy DEST="/path/to/extensions/x4corp"`. It requires
+an existing `content.xml` and leaves the native bridge and manifests alone.
 
 The Python suite covers:
 

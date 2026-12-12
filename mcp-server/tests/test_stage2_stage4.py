@@ -63,10 +63,11 @@ async def test_stage2_and_stage4_tools_over_bridge(tmp_path) -> None:
         assert bridge.status()["connected"]
 
         mcp = srv.build_server()
-        # Original 59 tools plus six corporation tools.
+        # Original 65 tools plus three autopilot tools.
         tools = {t.name for t in await mcp.list_tools()}
-        assert len(tools) == 65
+        assert len(tools) == 68
         for expected in (
+            "x4_treasury_rebalance", "x4_auto_deploy_fleet", "x4_factory_advisor",
             "x4_profit_report", "x4_find_opportunities", "x4_scout_plan",
             "x4_find_best_crew", "x4_blueprint_tracker", "x4_watchdog_config",
             "x4_brief",

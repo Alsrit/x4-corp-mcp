@@ -327,6 +327,17 @@ function M.station_transfer_funds(params)
     local stid = to_64bit_id(station_id)
     local ok_bp, before_player = call_global("GetPlayerMoney")
     local ok_bs, before_station = call_global("GetAccountData", stid, "money")
+    if params.min_player_reserve then
+        -- Recheck inside the transfer tick: a failed sweep or concurrent spending
+        -- must not fund a planned top-up out of the player's reserve.
+        local cash, balance = as_number(before_player), as_number(before_station)
+        if not GetComponentData(stid, "isplayerowned") or not ok_bp or not cash or not ok_bs or not balance
+            or (direction == "to_station" and (cash - amount < params.min_player_reserve
+                or amount > math.ceil(params.target - balance)))
+            or (direction == "to_player" and balance - amount < params.target) then
+            return { ok = false, verified = false, error = "ownership or balance changed; replan treasury" }
+        end
+    end
     before_player = ok_bp and as_number(before_player) or 0
     before_station = ok_bs and as_number(before_station) or 0
 

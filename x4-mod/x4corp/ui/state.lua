@@ -593,7 +593,7 @@ local function npc_skill(id, role, skill, textid)
     local found, skills = call_global("GetComponentData", npc, "skills")
     if found and type(skills) == "table" then
         for _, entry in ipairs(skills) do
-            if entry.id == skill or entry.textid == textid then
+            if entry.id == skill or entry.name == skill or entry.textid == textid then
                 return true, as_number(entry.value)
             end
         end

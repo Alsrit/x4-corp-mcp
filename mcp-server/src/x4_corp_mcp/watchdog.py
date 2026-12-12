@@ -11,7 +11,9 @@ class Watchdog:
     def __init__(self, request, clock=time.monotonic):
         self.request, self.clock = request, clock
         self.config = dict(enabled=True, auto_flee_civilians=False,
-                           idle_threshold_minutes=10, low_budget_ratio=0.25)
+                           idle_threshold_minutes=10, low_budget_ratio=0.25, qrf_commander_id=None)
+        self.qrf_task = None
+        self.qrf_until = 0
         self.tasks = set()
         self.incidents = deque(maxlen=100)
         self.conditions = {}
@@ -25,6 +27,13 @@ class Watchdog:
         self.conditions.clear()
         self.idle.clear()
         self.cooldown.clear()
+        self.qrf_until = 0
+
+    def set_commander(self, commander):
+        if commander != self.config["qrf_commander_id"]:
+            if self.qrf_task:
+                self.qrf_task.cancel()
+            self.config["qrf_commander_id"] = commander
 
     def alerts(self, limit=10):
         recent = list(reversed(self.incidents))
@@ -52,12 +61,29 @@ class Watchdog:
                 self.conditions.pop((kind, code), None)
             return
         alert["attacker"] = data.get("attacker")
+        commander = self.config["qrf_commander_id"]
+        if (commander and code != commander and now >= self.qrf_until
+                and (not self.qrf_task or self.qrf_task.done())):
+            self.qrf_until = now + 120
+            self.qrf_task = asyncio.create_task(self._protect(commander, code, alert))
+            self.tasks.add(self.qrf_task)
+            self.qrf_task.add_done_callback(self.tasks.discard)
         if self.config["auto_flee_civilians"] and now >= self.cooldown.get(code, 0):
             self.cooldown = {k: t for k, t in self.cooldown.items() if t > now}
             self.cooldown[code] = now + 60
             task = asyncio.create_task(self._withdraw(code, alert))
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
+
+    async def _protect(self, commander, code, alert):
+        try:
+            result = await self.request("qrf_protect", dict(commander_id=commander, idcode=code),
+                                        object_id=commander)
+            alert["qrf"] = result.get("status")
+            if alert["qrf"] == "ineligible":
+                self.qrf_until = 0
+        except Exception as exc:
+            alert["qrf"] = str(exc)[:160]
 
     async def _withdraw(self, code, alert):
         try:

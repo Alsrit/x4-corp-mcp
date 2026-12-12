@@ -83,6 +83,7 @@ class X4BridgeServer:
         request_timeout: float = 10.0,
         heartbeat_timeout: float = 4.0,
         audit_path: str | os.PathLike[str] | None = None,
+        analytics_path: str | os.PathLike[str] | None = None,
         max_line_bytes: int = 2 * 1024 * 1024,
     ) -> None:
         self.host = host
@@ -112,7 +113,7 @@ class X4BridgeServer:
         self._events: deque[EventRecord] = deque(maxlen=event_buffer)
         self._event_seq = 0
         self._event_waiters: list[asyncio.Event] = []
-        self.analytics = Analytics()
+        self.analytics = Analytics(state_path=analytics_path)
         self.watchdog = Watchdog(self.request)
 
         self._client_info: dict[str, Any] = {}
@@ -173,6 +174,7 @@ class X4BridgeServer:
         self._writer_task = None
         self._client_task = None
         self._fail_pending(BridgeNotConnected("bridge stopped"))
+        self.analytics.flush()
         await self._audit({"event": "stop"})
 
     # --------------------------------------------------------------- client
@@ -283,7 +285,8 @@ class X4BridgeServer:
             )
             self._events.append(record)
             if record.name == "game_loaded":
-                self.analytics = Analytics()
+                self.analytics.reset()
+                self.analytics.flush()
                 self.watchdog.reset()
             elif isinstance(record.data, dict):
                 self.analytics.event(record.name, record.data)

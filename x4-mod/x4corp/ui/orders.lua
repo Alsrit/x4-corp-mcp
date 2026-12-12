@@ -360,7 +360,20 @@ local function apply_order_params(luaid, target_idx, param_map)
         local param = pending[index]
         if param then
             local converted = convert_param_value(param.value, def.type)
-            local ok_set, err_set = call_global("SetOrderParam", ship, target_idx, index, nil, converted)
+            local ok_set, err_set = true, nil
+            if def.name == "warebasket" and def.type == "list" and type(converted) == "table" then
+                -- menu_map.buttonSetOrderParam: nil list index appends ONE ware.
+                for i = #(def.value or {}), 1, -1 do
+                    ok_set, err_set = call_global("RemoveOrderListParam", ship, target_idx, index, i)
+                    if not ok_set or err_set == false then break end
+                end
+                for _, ware in ipairs(converted) do
+                    if not ok_set or err_set == false then break end
+                    ok_set, err_set = call_global("SetOrderParam", ship, target_idx, index, nil, ware)
+                end
+            else
+                ok_set, err_set = call_global("SetOrderParam", ship, target_idx, index, nil, converted)
+            end
             if ok_set and err_set ~= false then
                 applied[#applied + 1] = def.name or tostring(index)
             else
@@ -542,6 +555,17 @@ function M.give_order(params)
     local luaid = to_64bit_id(ship_id)
     local is_default = params.is_default == true
     local should_enable = params.enable ~= false
+    if params.auto_deploy then
+        local owned, pilot = GetComponentData(luaid, "isplayerowned", "assignedpilot")
+        local parent = GetCommander(luaid)
+        local ops = get_state().ship_operations(luaid)
+        if not owned or not pilot or normalize_id(pilot) == "0"
+            or normalize_id(C.GetPlayerOccupiedShipID()) == ship_id or (parent and normalize_id(parent) ~= "0")
+            or (params.only_idle and (ops.queued ~= 0 or
+                (ops.default ~= "Wait" and ops.default ~= "HoldPosition" and not ops.default_failure))) then
+            return { ok = false, verified = false, error = "ship no longer eligible" }
+        end
+    end
 
     -- 1. Pre-check: IsOrderSelectableFor
     local ok_sel, selectable = call_c("IsOrderSelectableFor", order_id, luaid)

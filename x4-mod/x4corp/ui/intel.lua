@@ -608,8 +608,45 @@ local function array()
     return setmetatable({}, { __jsontype = "array" })
 end
 
+local function neighbors(gates, include_unknown)
+    local result = array()
+    for _, gate in ipairs(gates) do
+        if gate.destination_id and gate.active ~= false and (gate.known or include_unknown) then
+            result[#result + 1] = gate.destination_id
+        end
+    end
+    return result
+end
+
+local function deployment_ships(role)
+    local ships = array()
+    local occupied = normalize_id(C.GetPlayerOccupiedShipID())
+    for _, id in ipairs(assert(get_state().ship_ids())) do
+        local ship = to_64bit_id(id)
+        local purpose, macro = GetComponentData(ship, "primarypurpose", "macro")
+        if purpose == role then
+            -- menu_ship_configuration: storage tags are a map, not an array.
+            local tags = GetMacroData(macro, "storagetags") or {}
+            local parent = GetCommander(ship)
+            local cargo = role == "trade" and (tags.container or tags.universal) and "container"
+                or tags.solid and "solid" or tags.liquid and "liquid" or "unknown"
+            local row = { id = id, primarypurpose = purpose, cargo = cargo, occupied = id == occupied,
+                commander = parent and normalize_id(parent) ~= "0" or false,
+                operations = get_state().ship_operations(ship) }
+            if C.IsComponentClass(ship, "ship_l") then row.class = "ship_l"
+            elseif C.IsComponentClass(ship, "ship_xl") then row.class = "ship_xl" end
+            if role == "trade" then
+                -- TradeRoutine is internal in vanilla 9.00; use the player wrapper there.
+                row.trade_order = C.IsOrderSelectableFor("TradeRoutine", ship) and "TradeRoutine" or "TradeRoutine_Advanced"
+            end
+            ships[#ships + 1] = row
+        end
+    end
+    return ships
+end
+
 function M.opportunity_snapshot(p)
-    local sectors, wanted = array(), {}
+    local sectors, wanted, transport = array(), {}, {}
     for _, ware in ipairs(p.wares) do wanted[ware] = true end
     for _, entry in ipairs(assert(get_state().sectors())) do
         local id = type(entry) == "table" and entry.id or entry
@@ -619,11 +656,7 @@ function M.opportunity_snapshot(p)
             sectors[#sectors + 1] = row
             local gates, _, available = sector_objects(sector, true, not p.known_only)
             assert(available, "gate list unavailable")
-            for _, gate in ipairs(gates) do
-                if gate.destination_id and gate.active ~= false and (gate.known or not p.known_only) then
-                    row.neighbors[#row.neighbors + 1] = gate.destination_id
-                end
-            end
+            row.neighbors = neighbors(gates, not p.known_only)
             if p.mode ~= "trade" then row.resources = sector_resources(sector) end
             for _, station in ipairs(GetContainedStations(sector, p.known_only)) do
                 if not p.known_only or known(station) then
@@ -631,6 +664,9 @@ function M.opportunity_snapshot(p)
                         local t = type(item) == "table" and item or GetTradeData(item)
                         if t and t.ware and (not next(wanted) or wanted[t.ware])
                             and (p.mode ~= "mining" or t.isbuyoffer) and t.price and t.amount then
+                            if p.role == "trade" and not transport[t.ware] then
+                                transport[t.ware] = GetWareData(t.ware, "transport")
+                            end
                             row.offers[#row.offers + 1] = {
                                 t.ware, normalize_id(station), t.isbuyoffer == true, tonumber(t.price), tonumber(t.amount),
                             }
@@ -640,7 +676,8 @@ function M.opportunity_snapshot(p)
             end
         end
     end
-    return { ok = true, sectors = sectors }
+    return { ok = true, sectors = sectors, ships = p.role and deployment_ships(p.role),
+        transport = p.role and transport }
 end
 
 -- menu_interactmenu: sample real mineral/gas yields on a bounded sector grid.
@@ -679,7 +716,9 @@ function M.scout_snapshot(p)
             local def = snap.default_order and snap.default_order.id
             local free = snap.operations.queued == 0 and (def == "Wait" or def == "HoldPosition")
             if (free or (selected[id] and p.action ~= "gates")) and snap.count == snap.operations.queued then
-                ships[#ships + 1] = { id = id, deployables = snap.deployables }
+                local sector = GetComponentData(ship, "sectorid")
+                ships[#ships + 1] = { id = id, deployables = snap.deployables,
+                    sector_id = sector and normalize_id(sector), position = sector_position(ship) }
             end
         end
     end
@@ -720,7 +759,47 @@ function M.scout_snapshot(p)
         end
     end
     assert(#sectors > 0, "no known sector")
-    return { ok = true, ships = ships, sectors = sectors }
+    local graph = {}
+    for _, row in ipairs(sectors) do graph[row.sector_id] = neighbors(row.gates) end
+    if #ships > 1 and (p.sector_id or p.action ~= "gates") then
+        for _, entry in ipairs(assert(get_state().sectors())) do
+            local id = type(entry) == "table" and entry.id or entry
+            if not graph[id] and known(id) then
+                graph[id] = neighbors(sector_objects(to_64bit_id(id), true))
+            end
+        end
+    end
+    return { ok = true, ships = ships, sectors = sectors, graph = graph }
+end
+
+function M.qrf_protect(p)
+    local commander = to_64bit_id(p.commander_id)
+    local owned, pilot, code = GetComponentData(commander, "isplayerowned", "assignedpilot", "idcode")
+    if not owned or not pilot or normalize_id(pilot) == "0" or code == p.idcode
+        or normalize_id(C.GetPlayerOccupiedShipID()) == p.commander_id
+        or not C.IsComponentClass(commander, "ship") then
+        return { ok = true, status = "ineligible" }
+    end
+    if C.GetNumOrders(commander) ~= 0 then return { ok = true, status = "busy" } end
+    for _, ids in ipairs({get_state().ship_ids, get_state().station_ids}) do
+        for _, id in ipairs(assert(ids())) do
+            local target = to_64bit_id(id)
+            if GetComponentData(target, "idcode") == p.idcode and GetComponentData(target, "isplayerowned") then
+                local sector = GetComponentData(target, "sectorid")
+                local pos = sector_position(target)
+                if not pos or not sector or normalize_id(sector) == "0" then
+                    return { ok = true, status = "unknown position" }
+                end
+                pos.sector = normalize_id(sector)
+                -- order.fight.protect.position.xml: position pair and duration in seconds.
+                local result = X4CorpOrders.give_order({ship_id=p.commander_id, order_id="ProtectPosition",
+                    params={destination=pos, timeout=120}})
+                result.status = result.verified and "ProtectPosition" or "unconfirmed"
+                return result
+            end
+        end
+    end
+    return { ok = true, status = "target unavailable" }
 end
 
 function M.monitor_snapshot()
@@ -899,7 +978,7 @@ end
 
 function M.handle(method, params)
     if method == "opportunity_snapshot" or method == "scout_snapshot" or method == "monitor_snapshot"
-        or method == "civilian_flee" or method == "best_crew" or method == "blueprint_snapshot" then
+        or method == "civilian_flee" or method == "qrf_protect" or method == "best_crew" or method == "blueprint_snapshot" then
         local ok, result = pcall(M[method], params or {})
         if not ok then return { ok = false, error = tostring(result) } end
         return result
