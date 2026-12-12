@@ -359,6 +359,8 @@ local function get_player_station_ids(limit)
     return out, nil
 end
 
+M.ship_ids, M.station_ids = get_player_ship_ids, get_player_station_ids
+
 local function get_order_definitions(limit)
     if not ffi then return nil, "ffi unavailable" end
     local okcdef = ensure_cdef("OrderDefinition", [[
@@ -494,6 +496,8 @@ local function get_sectors(limit)
     end
     return nil, "GetSectors unavailable (Lua helper and C export)"
 end
+
+M.sectors = get_sectors
 
 function M.status()
     local out = {
@@ -695,6 +699,7 @@ function M.list_fleets(params)
             stations[c.commander] = ok and station and M.station_operations(parent) or false
         end
         c.operations = M.ship_operations(M.to_lua_id(id), stations[c.commander] or nil)
+        c.primarypurpose = component_field(id, "primarypurpose")
         ships[#ships + 1] = c
         local commander = c.commander
         if commander and commander ~= "0" then

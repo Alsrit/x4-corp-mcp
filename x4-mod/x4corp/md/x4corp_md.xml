@@ -9,23 +9,25 @@
 
       "object_destroyed|<idcode>"
       "object_attacked|<idcode>|<attacker idcode>"
-      "trade_completed|<ware>|<buyer>|<seller>"
+      "trade_completed|<ware>|<buyer>|<seller>|<amount>|<unit Cr>|<player buys>|<player sells>"
       "game_loaded"
 
   The Lua transport (ui/transport.lua) parses it and sends JSON to the local
   MCP server.  Object names and other details are queried by the server, so
   user-controlled names never need to cross this channel.
 -->
-<mdscript name="x4corp_md">
+<mdscript name="X4Corp_MD">
   <cues>
-    <cue name="X4Corp_Root" instantiate="true" namespace="this">
+    <cue name="X4Corp_Loaded" instantiate="true">
       <conditions>
         <event_game_loaded />
       </conditions>
       <actions>
         <raise_lua_event name="'x4corp.evt'" param="'game_loaded'" />
       </actions>
+    </cue>
 
+    <cue name="X4Corp_Root" namespace="this">
       <cues>
         <cue name="X4Corp_ObjectDestroyed" instantiate="true">
           <conditions>
@@ -41,7 +43,7 @@
             <event_player_owned_attacked />
           </conditions>
           <actions>
-            <raise_lua_event name="'x4corp.evt'" param="'object_attacked|' + @event.param.idcode + '|' + @event.param2.idcode" />
+            <raise_lua_event name="'x4corp.evt'" param="'object_attacked|' + @event.object.idcode + '|' + @event.param.idcode" />
           </actions>
         </cue>
 
@@ -59,8 +61,10 @@
             <event_trade_completed space="player.galaxy" />
           </conditions>
           <actions>
-            <do_if value="@event.param.buyer.isplayerowned or @event.param.seller.isplayerowned">
-              <raise_lua_event name="'x4corp.evt'" param="'trade_completed|' + @event.param.ware.id + '|' + @event.param.buyer.idcode + '|' + @event.param.seller.idcode" />
+            <!-- common.xsd: param is the offer, param2 the actual deal. -->
+            <set_value name="$deal" exact="if event.param2 then event.param2 else event.param"/>
+            <do_if value="@$deal.buyer.isplayerowned or @$deal.seller.isplayerowned">
+              <raise_lua_event name="'x4corp.evt'" param="'trade_completed|' + @$deal.ware.id + '|' + @$deal.buyer.idcode + '|' + @$deal.seller.idcode + '|' + @$deal.transferredamount + '|' + (@$deal.unitprice / 1Cr) + '|' + (if @$deal.buyer.isplayerowned and not @$deal.buyfree then 1 else 0) + '|' + (if @$deal.seller.isplayerowned and not @$deal.sellfree then 1 else 0)" />
             </do_if>
           </actions>
         </cue>

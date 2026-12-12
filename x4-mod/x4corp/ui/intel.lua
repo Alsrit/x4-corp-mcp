@@ -22,11 +22,13 @@ local function get_state()
 end
 
 local function to_64bit_id(id)
+    if type(id) == "userdata" then return ConvertIDTo64Bit(id) end
     local st = get_state()
     return (st and st.to_lua_id) and st.to_lua_id(id) or id
 end
 
 local function normalize_id(id)
+    if type(id) == "userdata" then id = ConvertIDTo64Bit(id) end
     local st = get_state()
     return (st and st.normalize_id) and st.normalize_id(id) or tostring(id)
 end
@@ -222,7 +224,7 @@ local function sector_position(id)
     if ok and pos then return { x = pos.x, y = pos.y, z = pos.z } end
 end
 
-local function sector_objects(sector)
+local function sector_objects(sector, graph, include_unknown)
     local gates, deployed = {}, {}
     local ok, ids = call_global("GetGates", sector)
     local gates_available = ok and type(ids) == "table"
@@ -238,7 +240,7 @@ local function sector_objects(sector)
                 local found, adjacent = call_global("GetContextByClass", exit, "sector")
                 if found and adjacent and normalize_id(adjacent) ~= "0" then
                     row.destination_known = known(adjacent)
-                    if row.destination_known then
+                    if row.destination_known or include_unknown then
                         row.destination_id = normalize_id(adjacent)
                         local named, name = call_global("GetComponentData", adjacent, "name")
                         if named then row.destination = name end
@@ -248,6 +250,7 @@ local function sector_objects(sector)
         end
         gates[#gates + 1] = row
     end
+    if graph then return gates, nil, gates_available end
     local owned, objects = call_global("GetContainedObjectsByOwner", "player", sector)
     local objects_available = owned and type(objects) == "table"
     for _, id in ipairs(objects_available and objects or {}) do
@@ -259,6 +262,20 @@ local function sector_objects(sector)
         end
     end
     return gates, deployed, gates_available, objects_available
+end
+
+local function sector_resources(luaid)
+    local resources = {}
+    local n = C.GetNumDiscoveredSectorResources(luaid)
+    if n > 0 then
+        local buf = ffi.new("WareYield[?]", n)
+        for i = 0, C.GetDiscoveredSectorResources(buf, n, luaid) - 1 do
+            resources[#resources + 1] = {
+                ware = cstr(buf[i].ware), current = as_number(buf[i].current), max = as_number(buf[i].max),
+            }
+        end
+    end
+    return resources
 end
 
 function M.get_sector_intel(params)
@@ -274,25 +291,8 @@ function M.get_sector_intel(params)
         "GetComponentData", luaid, "name", "owner", "sunlight", "population"
     )
 
-    local resources = {}
-    if ffi and C then
-        local ok_nr, nr = call_c("GetNumDiscoveredSectorResources", luaid)
-        nr = ok_nr and as_number(nr) or 0
-        if nr > 0 then
-            local ok_a, buf = pcall(ffi.new, "WareYield[?]", nr)
-            if ok_a then
-                local ok_g, got = call_c("GetDiscoveredSectorResources", buf, nr, luaid)
-                got = ok_g and as_number(got) or 0
-                for i = 0, got - 1 do
-                    resources[#resources + 1] = {
-                        ware = cstr(buf[i].ware),
-                        current = as_number(buf[i].current),
-                        max = as_number(buf[i].max),
-                    }
-                end
-            end
-        end
-    end
+    local read, resources = pcall(sector_resources, luaid)
+    if not read then resources = {} end
 
     return {
         ok = true,
@@ -427,7 +427,8 @@ function M.assign_crew_post(params)
     local ok_n, npcs = call_global("GetNPCs", t64)
     if ok_n and type(npcs) == "table" then
         for _, nid in ipairs(npcs) do
-            local ok_p, p = call_global("GetComponentData", nid, "postid")
+            local ok_p, p = call_global("GetComponentData", nid, "poststring")
+            if not ok_p or not p then ok_p, p = call_global("GetComponentData", nid, "postid") end
             if ok_p and tostring(p) == post_id then
                 local ok_conv, n64 = call_global("ConvertIDTo64Bit", nid)
                 local found_id = normalize_id(ok_conv and n64 or nid)
@@ -603,7 +604,306 @@ function M.order_capabilities(params)
     }
 end
 
+local function array()
+    return setmetatable({}, { __jsontype = "array" })
+end
+
+function M.opportunity_snapshot(p)
+    local sectors, wanted = array(), {}
+    for _, ware in ipairs(p.wares) do wanted[ware] = true end
+    for _, entry in ipairs(assert(get_state().sectors())) do
+        local id = type(entry) == "table" and entry.id or entry
+        local sector, discovered = to_64bit_id(id), known(id)
+        if discovered or not p.known_only then
+            local row = { id = id, known = discovered, neighbors = {}, offers = {}, resources = {} }
+            sectors[#sectors + 1] = row
+            local gates, _, available = sector_objects(sector, true, not p.known_only)
+            assert(available, "gate list unavailable")
+            for _, gate in ipairs(gates) do
+                if gate.destination_id and gate.active ~= false and (gate.known or not p.known_only) then
+                    row.neighbors[#row.neighbors + 1] = gate.destination_id
+                end
+            end
+            if p.mode ~= "trade" then row.resources = sector_resources(sector) end
+            for _, station in ipairs(GetContainedStations(sector, p.known_only)) do
+                if not p.known_only or known(station) then
+                    for _, item in pairs(GetTradeList(station)) do
+                        local t = type(item) == "table" and item or GetTradeData(item)
+                        if t and t.ware and (not next(wanted) or wanted[t.ware])
+                            and (p.mode ~= "mining" or t.isbuyoffer) and t.price and t.amount then
+                            row.offers[#row.offers + 1] = {
+                                t.ware, normalize_id(station), t.isbuyoffer == true, tonumber(t.price), tonumber(t.amount),
+                            }
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return { ok = true, sectors = sectors }
+end
+
+-- menu_interactmenu: sample real mineral/gas yields on a bounded sector grid.
+local function probe_points(sector)
+    local points = {}
+    for x = -4, 4 do
+        for z = -4, 4 do
+            local position = { x = x * 25000, y = 0, z = z * 25000 }
+            local pos = ffi.new("Coord3D", position)
+            local n = C.GetNumMineablesAtSectorPos(sector, pos)
+            if n > 0 then
+                local buf = ffi.new("YieldInfo[?]", n)
+                local amount = 0
+                for i = 0, C.GetMineablesAtSectorPos(buf, n, sector, pos) - 1 do
+                    amount = amount + tonumber(buf[i].amount)
+                end
+                if amount > 10 then points[#points + 1] = { position = position, yield = amount } end
+            end
+        end
+    end
+    return points
+end
+
+function M.scout_snapshot(p)
+    local ships, sectors, selected = array(), array(), {}
+    for _, id in ipairs(p.ship_ids or {}) do selected[id] = true end
+    local occupied = normalize_id(C.GetPlayerOccupiedShipID())
+    for _, id in ipairs(assert(get_state().ship_ids())) do
+        local ship = to_64bit_id(id)
+        local pilot, kind = GetComponentData(ship, "assignedpilot", "shiptype")
+        local auto = not p.ship_ids and kind == "scout"
+        local commander = auto and GetCommander(ship)
+        if id ~= occupied and pilot and normalize_id(pilot) ~= "0" and
+            (selected[id] or (auto and (not commander or normalize_id(commander) == "0"))) then
+            local snap = X4CorpOrders.get_orders({ ship_id = id })
+            local def = snap.default_order and snap.default_order.id
+            local free = snap.operations.queued == 0 and (def == "Wait" or def == "HoldPosition")
+            if (free or (selected[id] and p.action ~= "gates")) and snap.count == snap.operations.queued then
+                ships[#ships + 1] = { id = id, deployables = snap.deployables }
+            end
+        end
+    end
+    local ids
+    if p.sector_id then
+        ids = { { id = p.sector_id } }
+    elseif p.action == "gates" then
+        ids = assert(get_state().sectors())
+    else
+        ids = { { id = normalize_id(C.GetContextByClass(C.GetPlayerID(), "sector", false)) } }
+    end
+    for _, entry in ipairs(ids) do
+        local id = type(entry) == "table" and entry.id or entry
+        if known(id) then
+            local sector = to_64bit_id(id)
+            local row
+            if p.action == "gates" then
+                local gates, _, available = sector_objects(sector, true)
+                row = { ok = C.IsComponentClass(sector, "sector"), sector_id = id, gates = gates,
+                    gates_available = available, error = "not a sector" }
+            else
+                row = M.get_sector_intel({ sector_id = id })
+            end
+            assert(row.ok, row.error)
+            assert(row.gates_available or p.action == "probes", "gate list unavailable")
+            assert(row.deployed_available or p.action == "gates", "deployable list unavailable")
+            if p.action == "satellites" then
+                row.stations = {}
+                for _, station in ipairs(GetContainedStations(sector, true)) do
+                    if known(station) then
+                        row.stations[#row.stations + 1] = { id = normalize_id(station), position = sector_position(station) }
+                    end
+                end
+            elseif p.action == "probes" then
+                row.points = probe_points(sector)
+            end
+            sectors[#sectors + 1] = row
+        end
+    end
+    assert(#sectors > 0, "no known sector")
+    return { ok = true, ships = ships, sectors = sectors }
+end
+
+function M.monitor_snapshot()
+    local ships, stations = array(), array()
+    local default, failure = ffi.new("Order[1]"), ffi.new("OrderFailure")
+    for _, id in ipairs(assert(get_state().ship_ids())) do
+        local ship = to_64bit_id(id)
+        local purpose, code = GetComponentData(ship, "primarypurpose", "idcode")
+        if purpose == "mine" or purpose == "trade" then
+            local ops = { queued = tonumber(C.GetNumOrders(ship)) }
+            if ops.queued == 0 then
+                if C.GetDefaultOrder(default, ship) then ops.default = cstr(default[0].orderdef) end
+                ops.default_failure = C.GetDefaultOrderFailure(failure, ship)
+            end
+            ships[#ships + 1] = { id = id, idcode = code, primarypurpose = purpose, operations = ops }
+        end
+    end
+    for _, id in ipairs(assert(get_state().station_ids())) do
+        local station = to_64bit_id(id)
+        stations[#stations + 1] = { id = id, idcode = GetComponentData(station, "idcode"),
+            operations = get_state().station_operations(station) }
+    end
+    return { ok = true, money = GetPlayerMoney(), ships = ships, stations = stations }
+end
+
+-- menu_interactmenu.orderWithdrawFromCombat / setOrderImmediate, without clearing orders.
+function M.civilian_flee(p)
+    for _, id in ipairs(assert(get_state().ship_ids())) do
+        local ship = to_64bit_id(id)
+        if GetComponentData(ship, "idcode") == p.idcode then
+            local purpose, pilot, owned = GetComponentData(ship, "primarypurpose", "assignedpilot", "isplayerowned")
+            if not owned or not pilot or normalize_id(pilot) == "0" or normalize_id(C.GetPlayerOccupiedShipID()) == id
+                or (purpose ~= "mine" and purpose ~= "trade") or not C.IsOrderSelectableFor("Flee", ship) then break end
+            local n = C.GetNumOrders(ship)
+            if n > 0 then
+                local orders = ffi.new("Order3[?]", n)
+                assert(C.GetOrders3(orders, n, ship) == n, "incomplete queue")
+                for i = 0, n - 1 do
+                    if cstr(orders[i].orderdef) == "Flee" then return { ok = true, status = "already fleeing" } end
+                end
+            end
+            local idx = C.CreateOrder3(ship, "Flee", false, true, true)
+            assert(idx > 0, "Flee rejected")
+            SetOrderParam(ship, idx, 1, nil, "boost")
+            SetOrderParam(ship, idx, 3, nil, true)
+            C.EnableOrder(ship, idx)
+            local first = C.AdjustOrder(ship, idx, 1, true, false, true) and 1 or 2
+            local moved = C.AdjustOrder(ship, idx, first, true, false, false)
+            return { ok = true, status = moved and "Flee" or "Flee priority unconfirmed" }
+        end
+    end
+    return { ok = true, status = "ineligible" }
+end
+
+-- menu_playerinfo employee enumeration; menu_map uses SkillInfo for NPCSeed.
+-- A seed is scoped to its container and is NOT an entity UniverseID.
+function M.best_crew(p)
+    local skill = ({ manager = "management", pilot = "piloting", service = "engineering", marine = "boarding" })[p.role]
+    local rows, seen = array(), {}
+    local function add(row, skills)
+        if not p.include_assigned and row.post and row.post ~= "" and row.post ~= "unassigned" then return end
+        local value = skills[skill]
+        if p.role == "marine" then
+            value = value or skills.morale
+            row.morale = (skills.morale or 0) / 3
+        end
+        if not value or value / 3 < p.min_stars then return end
+        row.stars = value / 3
+        rows[#rows + 1] = row
+    end
+    local function entities(container, id, name, ...)
+        local npcs = GetNPCs(container) or {}
+        for _, npc in pairs({...}) do
+            if npc then npcs[#npcs + 1] = npc end
+        end
+        for _, npc in ipairs(npcs) do
+            local entity = normalize_id(ConvertIDTo64Bit(npc))
+            local owned, npcname, post, raw = GetComponentData(npc, "isplayerowned", "name", "poststring", "skills")
+            if owned and not seen[entity] then
+                seen[entity] = true
+                local skills = {}
+                for _, entry in ipairs(raw or {}) do
+                    local key = entry.name or entry.id
+                    if key then skills[key] = tonumber(entry.value) end
+                end
+                add({ entity_id = entity, name = npcname, post = post, object_id = id, location = name }, skills)
+            end
+        end
+    end
+    local nskills, nroles = C.GetNumSkills(), C.GetNumAllRoles()
+    local buf, people = ffi.new("SkillInfo[?]", nskills), ffi.new("PeopleInfo[?]", nroles)
+    for _, id in ipairs(assert(get_state().ship_ids())) do
+        local ship = to_64bit_id(id)
+        local name, deployed, pilot = GetComponentData(ship, "name", "isdeployable", "assignedaipilot")
+        if not deployed and not C.IsUnit(ship) then
+            entities(ship, id, name, pilot)
+            local function persons(role, level)
+                for _, person in ipairs(GetRoleTierNPCs(ship, role, level)) do
+                    local skills = {}
+                    local seed = C.ConvertStringTo64Bit(tostring(person.seed))
+                    for j = 0, C.GetPersonSkills3(buf, nskills, seed, ship) - 1 do
+                        skills[cstr(buf[j].id)] = tonumber(buf[j].value)
+                    end
+                    add({ person_seed = normalize_id(seed), object_id = id, location = name,
+                        name = person.name, post = role }, skills)
+                end
+            end
+            for i = 0, C.GetPeople2(people, nroles, ship, true) - 1 do
+                local role, n = cstr(people[i].id), people[i].numtiers
+                if role == "unassigned" then
+                    persons(role, 0)
+                elseif p.include_assigned and n > 0 then
+                    local tiers = ffi.new("RoleTierData[?]", n)
+                    for j = 0, C.GetRoleTiers(tiers, n, ship, role) - 1 do
+                        if tiers[j].amount > 0 then persons(role, tiers[j].skilllevel) end
+                    end
+                end
+            end
+        end
+    end
+    for _, id in ipairs(assert(get_state().station_ids())) do
+        local station = to_64bit_id(id)
+        entities(station, id, GetComponentData(station, "name", "tradenpc", "shiptrader"))
+    end
+    table.sort(rows, function(a, b)
+        if a.stars == b.stars then return (a.morale or 0) > (b.morale or 0) end
+        return a.stars > b.stars
+    end)
+    local count = #rows
+    for i = count, p.limit + 1, -1 do rows[i] = nil end
+    return { ok = true, candidates = rows, count = count, skill = skill }
+end
+
+-- Price rules, tags and ownership keys from menu_trader_blueprintsorlicences.
+function M.blueprint_snapshot(p)
+    local owned, seen, rows = {}, {}, array()
+    local n = C.GetNumBlueprints("", "", "")
+    local buf = ffi.new("UIBlueprint[?]", n)
+    for i = 0, C.GetBlueprints(buf, n, "", "", "") - 1 do
+        owned[cstr(buf[i].ware)] = true
+    end
+    local tags = {
+        modules = { "module" }, ships = { "ship" },
+        equipment = { "weapon", "turret", "shield", "engine", "thruster", "missile", "drone",
+            "lasertower satellite mine navbeacon resourceprobe", "countermeasure" },
+    }
+    local exclude = "noplayerblueprint missiononly"
+    for category, list in pairs(tags) do
+        if p.category == "all" or p.category == category then
+            for _, tag in ipairs(list) do
+                n = C.GetNumWares(tag, false, p.faction, exclude)
+                local wares = ffi.new("const char*[?]", n)
+                for i = 0, C.GetWares(wares, n, tag, false, p.faction, exclude) - 1 do
+                    local ware = cstr(wares[i])
+                    local avg, max, bp, macro, licence = GetWareData(ware, "avgprice", "maxprice",
+                        "hasblueprint", "component", "tradelicence")
+                    local valid = bp
+                    if category == "equipment" then
+                        valid = not (macro and macro ~= "" and GetMacroData(macro, "hasinfoalias"))
+                    end
+                    if valid and not seen[ware] then
+                        seen[ware] = true
+                        local row = { ware = ware, macro = macro or "", category = category, owned = owned[ware] == true,
+                            price = tag == "module" and max or avg * 10, licence = licence }
+                        if p.faction ~= "" and licence and licence ~= "" then
+                            row.licensed = HasLicence("player", licence, p.faction)
+                        end
+                        rows[#rows + 1] = row
+                    end
+                end
+            end
+        end
+    end
+    return { ok = true, blueprints = rows, player_money = GetPlayerMoney() }
+end
+
 function M.handle(method, params)
+    if method == "opportunity_snapshot" or method == "scout_snapshot" or method == "monitor_snapshot"
+        or method == "civilian_flee" or method == "best_crew" or method == "blueprint_snapshot" then
+        local ok, result = pcall(M[method], params or {})
+        if not ok then return { ok = false, error = tostring(result) } end
+        return result
+    end
     if method == "get_crew" then
         return M.get_crew(params)
     elseif method == "assign_crew_post" then

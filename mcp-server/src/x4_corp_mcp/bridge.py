@@ -20,6 +20,9 @@ from pathlib import Path
 from typing import Any
 from weakref import WeakValueDictionary
 
+from .analytics import Analytics
+from .watchdog import Watchdog
+
 
 class BridgeError(RuntimeError):
     """Base class for bridge failures."""
@@ -109,6 +112,8 @@ class X4BridgeServer:
         self._events: deque[EventRecord] = deque(maxlen=event_buffer)
         self._event_seq = 0
         self._event_waiters: list[asyncio.Event] = []
+        self.analytics = Analytics()
+        self.watchdog = Watchdog(self.request)
 
         self._client_info: dict[str, Any] = {}
         self._connected_at: float | None = None
@@ -141,6 +146,7 @@ class X4BridgeServer:
         await self._audit({"event": "listen", "host": self.host, "port": self.bound_port})
 
     async def stop(self) -> None:
+        self.watchdog.reset()
         self._closed = True
         if self._server is not None:
             self._server.close()
@@ -190,6 +196,7 @@ class X4BridgeServer:
             with contextlib.suppress(asyncio.QueueFull):
                 old_queue.put_nowait(None)
         if old_writer is not None and old_writer is not writer:
+            self.watchdog.reset()
             self._fail_pending(BridgeNotConnected("client reconnected"))
             old_writer.close()
 
@@ -224,6 +231,7 @@ class X4BridgeServer:
                 self._last_error = f"client error: {exc}"
         finally:
             if self._writer is writer:
+                self.watchdog.reset()
                 self._writer = None
                 self._reader = None
                 self._write_queue = None
@@ -274,6 +282,12 @@ class X4BridgeServer:
                 ts=float(msg.get("t") or time.time()),
             )
             self._events.append(record)
+            if record.name == "game_loaded":
+                self.analytics = Analytics()
+                self.watchdog.reset()
+            elif isinstance(record.data, dict):
+                self.analytics.event(record.name, record.data)
+                self.watchdog.event(record.name, record.data)
             for waiter in self._event_waiters:
                 waiter.set()
             self._event_waiters.clear()
@@ -394,7 +408,18 @@ class X4BridgeServer:
         )
         if not ok:
             raise BridgeRequestError(method, str(error or "unknown error"), result)
+        if isinstance(result, dict):
+            self.analytics.observe(method, result)
+            if method in ("list_fleets", "list_stations", "monitor_snapshot"):
+                self.watchdog.observe(method, result)
         return result
+
+    async def monitor(self) -> None:
+        while True:
+            await asyncio.sleep(60)
+            if self.status()["ticking"]:
+                with contextlib.suppress(BridgeError):
+                    await self.request("monitor_snapshot" if self.watchdog.config["enabled"] else "empire_overview")
 
     # ---------------------------------------------------------------- events
     def events(

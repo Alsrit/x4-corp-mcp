@@ -1,20 +1,18 @@
 # x4-corp-mcp
 
-MCP server and in-game bridge for **X4: Foundations 9.00+**. The goal is a
-mod-compatible, read-only-first view of the player corporation: money, fleets,
-stations, live catalogs (including modded orders/wares), mission events and
-mod/debuglog diagnostics. Later stages add write operations with read-after-write
-verification and per-object queues.
+MCP server and in-game bridge for **X4: Foundations 9.00+**. Start with
+`x4_brief`, then inspect or manage fleets, stations, personnel and markets by
+ID. The full profile exposes **65 tools**; `X4CORP_PROFILE=core` keeps the
+16-tool subset. Orders and economic writes use per-object queues.
 
 ## Status
 
-This repository contains the **Stage 0 transport spike** and the **Stage 1
-read-only scaffold**:
+Components:
 
 - native Linux TCP bridge for the X4 LuaJIT UI sandbox;
 - additive X4 extension (UI + Mission Director), no vanilla UI patches and no
   dependency on `sn_mod_support_apis`;
-- local Python MCP server with read-only tools, an event feed, mod/debuglog
+- local Python MCP server with management tools, an event feed, mod/debuglog
   inspection and a development-only `x4_eval`;
 - unit tests plus two real integration tests (`luajit` + `x4bridge.so` against
   the Python bridge).
@@ -81,8 +79,8 @@ ready-to-install extension directory.
 3. Disable Protected UI Mode and restart X4.
 4. Start the MCP server before loading a save, or let the mod reconnect later.
 
-`content.xml` uses `save="0"`: the scaffold does not intentionally write save
-data, and is marked accordingly.
+`content.xml` uses `save="0"`. Orders, purchases and other changes made
+through the game still persist when you save.
 
 ## Run the MCP server
 
@@ -99,10 +97,11 @@ uv run x4-corp-mcp
 - Override with `X4CORP_BRIDGE_HOST`, `X4CORP_BRIDGE_PORT`,
   `X4CORP_MCP_HOST`, `X4CORP_MCP_PORT`, `X4CORP_AUDIT_LOG`.
 
-## MCP tools (Stage 1)
+## MCP tools
 
 | Tool | Purpose |
 |---|---|
+| `x4_brief` | Compact snapshot, recent events, hourly `pnl` and watchdog `alerts`; pass `since` for deltas |
 | `x4_status` | Bridge health, `ticking`, in-game time/version, mod summary |
 | `x4_ping` | Round-trip ping through Lua |
 | `x4_empire_overview` | Money, ship/station/build/alert counts |
@@ -112,6 +111,67 @@ uv run x4-corp-mcp
 | `x4_get_events` | Ring buffer of MD events |
 | `x4_mods_inspect` | `extensions/*/content.xml` graph + `debuglog.txt` tail |
 | `x4_eval` | Development escape hatch: isolated Lua snippet |
+
+### Management groups
+
+- **Ships and fleets:** `x4_ship_get_orders`, `x4_order_capabilities`,
+  `x4_ship_give_order`, `x4_ship_manage_orders`, fleet assignment/rename,
+  batch orders and renames, deployables, turrets, drones and group flags.
+- **Economy and policy:** `x4_market_scan`, `x4_trade_execute`, station
+  economy, budgets, funds, ware policies, trade rules, blacklists and responses.
+- **Construction and research:** station projects, plots, plans, builders,
+  build storage/tasks, modules, shipyard quotes, loadouts, purchase, repair,
+  resupply, sale and `x4_research_manage`.
+- **Intelligence:** sector intel and tactical snapshots, crew and post
+  assignment, diplomacy, logbook, corporate diagnostics and autosave.
+
+### Planning and monitoring (full profile)
+
+- `x4_profit_report(window_minutes=60, top=10)` counts completed trades.
+  Revenue is gross sales; net flow subtracts purchases; ROI is net flow
+  divided by purchases, not return on fleet capital. Internal transfers are
+  neutral. `cr_per_hour.trades` uses the requested window, while `.balance`
+  uses elapsed time between the first and last balance samples (including
+  non-trade spending). Missing rates are null. `by_object` uses MD idcodes;
+  zero/nonpositive earners use fleet IDs. Legacy events count as `unpriced`.
+  Buffers hold 20,000 trades and 4,096 balance samples in memory, reset on
+  game load/server restart. Time is host time, not SETA time.
+- `x4_find_opportunities(mode="all", wares=["ore"], max_jumps=2)` scans
+  discovered resources and station offers once. `mining` and `trade` rank
+  potential proceeds or margin divided by `1 + jumps` over active gate links.
+  `known_only=false` allows undiscovered links where the engine exposes them.
+  Volumes are ware units, before cargo capacity, restrictions or travel costs.
+- `x4_scout_plan(action="satellites", sector_id="…", ship_ids=["…"])`
+  previews a queue. Pass `execute=true` to issue orders. Omitting ships
+  selects free scouts; explicit ships can append deployments. Satellites
+  cover stations and gates within 30/75 km. `probes` samples a 25 km grid
+  within ±100 km of sector centre at y=0, skipping points within 3 km of
+  existing probes. Both use the player's sector by default and subtract
+  queued reservations. `gates` searches all known sectors by default and
+  sends one free ship per unknown exit. Check `unassigned` and each order's
+  `verified` flag; a failed write stops the batch without undoing prior orders.
+- `x4_find_best_crew(role="manager", min_stars=3)` ranks management,
+  piloting, engineering or boarding (morale breaks ties) for `manager`,
+  `pilot`, `service` or `marine`. Pass `entity_id` to `x4_assign_crew_post`.
+  Non-entity crew have a container-scoped `person_seed` instead; these need
+  promotion/transfer in game before entity assignment.
+- `x4_blueprint_tracker(faction="argon", category="modules")` compares the
+  trader catalogue with owned blueprints. Also accepts `ships`, `equipment`,
+  `all`, and `target_macros`. Empty faction means no faction filter.
+  Prices follow the vanilla trader; licence restrictions can still prevent
+  purchase. `remaining_credits` is the shortfall. ETA uses balance growth
+  when available, otherwise net trade rate. Unknown targets appear in `unmatched`.
+- `x4_watchdog_config()` returns settings and alerts. Monitoring defaults to
+  enabled, a 10-minute idle threshold and 25% of recommended station budget.
+  A minute timer samples the empire while the bridge ticks; brief/list calls
+  also update observations. Empty queues with a wait default or failed
+  behaviour count as idle. `auto_flee_civilians=true` opts into priority
+  `Flee` orders for attacked AI miners/traders (one attempt per idcode per
+  minute, existing Flee orders skipped). Settings last for the server session.
+
+Update **both** `ui/*.lua` and `md/x4corp_md.xml` in the extension and
+restart the MCP server and game after upgrading. The MD companion supplies
+trade amounts, unit prices, ownership flags and attacked object IDs.
 
 ## Scouting and troubleshooting (X4 9.00)
 
@@ -152,13 +212,15 @@ Python → Lua:
 {"type":"req","id":7,"method":"ping","params":{}}
 ```
 
-Methods: `ping`, `status`, `catalog`, `empire_overview`, `list_fleets`,
-`list_stations`, `eval`. Unknown methods return `{"ok":false,"error":...}`.
+Methods include `ping`, `status`, `catalog`, `empire_overview`, `list_fleets`,
+`list_stations`, `monitor_snapshot`, `scout_snapshot`, `opportunity_snapshot`,
+`best_crew`, `blueprint_snapshot`, `civilian_flee` and `eval`.
+Unknown methods return `{"ok":false,"error":...}`.
 `ticking` is derived from heartbeat freshness, so a minimised/paused UI is
 reported honestly while TCP may remain open.
 
 MD events cross the `raise_lua_event` boundary as a scalar pipe-delimited
-string (`object_destroyed|<idcode>`, `trade_completed|<ware>|<buyer>|<seller>`,
+string (`object_destroyed|<idcode>`, `trade_completed|ware|buyer|seller|amount|unitCr|playerBuys|playerSells`,
 etc.), because X4 does not reliably pass Lua tables through that channel. The
 Lua transport parses the string into the `evt.data` object shown above.
 
@@ -180,14 +242,11 @@ The Python suite covers:
 
 ## Notes and limitations
 
-- This is a scaffold. Exact X4 C-API property availability varies by game
-  build/DLC; every engine call is wrapped in `pcall` and reports per-field
-  errors instead of crashing the UI tick.
+- Engine API availability varies by build/DLC. LuaJIT tests mock the engine;
+  verify real order execution, prices and event delivery in game.
 - `GetSectors` is exposed as a Lua helper in some builds; the state module
   falls back to the C export and reports a clear error when neither exists.
 - The `x4_eval` tool is an escape hatch intended for development. It runs
   arbitrary Lua with a `_G` fallback environment; do not expose the MCP port
   beyond loopback.
-- No write operations, autosave triggers or read-after-write checks are
-  implemented yet (Stage 2+).
 - `x4bridge.so` is a build artifact and is intentionally gitignored.

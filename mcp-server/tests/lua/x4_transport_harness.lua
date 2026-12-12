@@ -45,6 +45,8 @@ local transport = dofile(transport_path)
 
 transport.start({ port = port, bridge_path = so_path, heartbeat_interval = 0.4 })
 transport.on_event(nil, "game_loaded")
+transport.on_event(nil, "trade_completed|ore|old|old")
+transport.on_event(nil, "trade_completed|ore||ABC-123|4|15.5|0|1")
 transport.on_event(nil, "object_destroyed|12345")
 
 print("TRANSPORT start")

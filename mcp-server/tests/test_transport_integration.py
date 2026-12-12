@@ -60,6 +60,9 @@ async def test_real_transport_modules_against_python_server(tmp_path):
             e for e in bridge.events()["events"] if e["name"] == "object_destroyed"
         ][0]
         assert destroyed["data"]["id"] == "12345"
+        pnl = bridge.analytics.report()
+        assert pnl["trade_count"] == 2 and pnl["unpriced"] == 1
+        assert pnl["by_object"] == [{"id": "ABC-123", "profit": 62}]
         evaluated = await bridge.request("eval", {"code": "return 6 * 7"}, timeout=3.0)
         assert evaluated["ok"] is True
         assert evaluated["result"] == "42"

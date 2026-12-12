@@ -24,6 +24,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import StrictInt
 
 from . import compact
+from . import strategy
 from . import mods as mods_parser
 from . import plans as plans_builder
 from .bridge import (
@@ -162,12 +163,17 @@ def build_server(profile: str | None = None) -> MCPServer:
             host=BRIDGE_HOST,
             port=BRIDGE_PORT,
             audit_path=AUDIT_PATH,
+            max_line_bytes=8 * 1024 * 1024,  # native X4B_MAX_TX, including market snapshots
         )
         await bridge.start()
         _bridge = bridge
+        monitor = asyncio.create_task(bridge.monitor())
         try:
             yield {"bridge": bridge}
         finally:
+            monitor.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await monitor
             _bridge = None
             await bridge.stop()
 
@@ -235,6 +241,8 @@ def build_server(profile: str | None = None) -> MCPServer:
             "ships": fleets_c.get("ships", []) if isinstance(fleets_c, dict) else [],
             "stations": stations_c.get("stations", []) if isinstance(stations_c, dict) else [],
             "events": compact_events,
+            "pnl": bridge.analytics.brief(),
+            "alerts": bridge.watchdog.alerts(lim),
             "next_since": next_since,
         }
         fp = compact.brief_fingerprint(payload)
@@ -246,10 +254,107 @@ def build_server(profile: str | None = None) -> MCPServer:
             return {
                 "ok": True,
                 "unchanged": True,
+                "pnl": payload["pnl"],
+                "alerts": payload["alerts"],
                 "game_time": payload["game_time"],
                 "next_since": next_since,
             }
         return payload
+
+    @mcp.tool()
+    async def x4_profit_report(window_minutes: int = 60, top: int = 10) -> dict[str, Any]:
+        """Windowed sale revenue, net trade flows, ROI and sampled balance rate (host minutes)."""
+        if not 1 <= window_minutes <= 43200 or not 1 <= top <= 100:
+            raise ToolError("window_minutes must be 1..43200 and top 1..100")
+        return get_bridge().analytics.report(window_minutes, top)
+
+    @mcp.tool()
+    async def x4_watchdog_config(
+        enabled: bool | None = None, auto_flee_civilians: bool | None = None,
+        idle_threshold_minutes: int | None = None, low_budget_ratio: float | None = None,
+    ) -> dict[str, Any]:
+        """Read alerts or update session monitoring. Automatic civilian Flee is opt-in."""
+        if idle_threshold_minutes is not None and not 1 <= idle_threshold_minutes <= 43200:
+            raise ToolError("idle_threshold_minutes must be 1..43200")
+        if low_budget_ratio is not None and not 0 <= low_budget_ratio <= 1:
+            raise ToolError("low_budget_ratio must be 0..1")
+        watch = get_bridge().watchdog
+        changes = dict(enabled=enabled, auto_flee_civilians=auto_flee_civilians,
+                       idle_threshold_minutes=idle_threshold_minutes, low_budget_ratio=low_budget_ratio)
+        watch.config.update({k: v for k, v in changes.items() if v is not None})
+        if enabled is False:
+            watch.reset()
+        elif auto_flee_civilians is False:
+            for task in watch.tasks:
+                task.cancel()
+        return {**watch.config, "alerts": watch.alerts(25)}
+
+    @mcp.tool()
+    async def x4_find_opportunities(
+        mode: str = "all", wares: list[str] | None = None, max_jumps: int = 2,
+        known_only: bool = True, limit: int = 10,
+    ) -> dict[str, Any]:
+        """Rank mining and/or trade routes by potential Cr per leg. Volume is in ware units."""
+        if mode not in ("all", "mining", "trade") or not 0 <= max_jumps <= 100 or not 1 <= limit <= 100:
+            raise ToolError("use all/mining/trade, max_jumps 0..100, limit 1..100")
+        snap = await _call("opportunity_snapshot", dict(mode=mode, wares=wares or [], known_only=known_only), 45)
+        return strategy.opportunities(snap, mode, wares, max_jumps, known_only, limit)
+
+    @mcp.tool()
+    async def x4_scout_plan(
+        action: str, sector_id: str | None = None, ship_ids: list[str] | None = None,
+        deployable: str | None = None, max_targets: int = 10, execute: bool = False,
+    ) -> dict[str, Any]:
+        """Plan satellites/probes in player or specified sector, or gates across known sectors.
+        Defaults to free scouts. Only execute=true appends orders; inspect partial failures before retrying.
+        """
+        if action not in ("satellites", "probes", "gates") or not 1 <= max_targets <= 100:
+            raise ToolError("use satellites/probes/gates and max_targets 1..100")
+        args: dict[str, Any] = {"action": action}
+        if sector_id is not None:
+            args["sector_id"] = _component_id(sector_id, "sector_id")
+        if ship_ids is not None:
+            args["ship_ids"] = [_component_id(i, "ship_id") for i in ship_ids]
+        snap = await _call("scout_snapshot", args, 30)
+        result = strategy.scout(snap, action, deployable, max_targets)
+        result["execute"] = execute
+        if execute:
+            for item in result["plan"]:
+                try:
+                    if action == "gates":
+                        res = await x4_ship_give_order(item["ship_id"], "MoveWait", {"gate": item["gate"]})
+                    else:
+                        res = await x4_ship_deploy_object(**item)
+                    item["verified"] = res.get("verified", False)
+                    item["order_idx"] = res.get("order_idx")
+                    if not item["verified"]:
+                        break
+                except (ToolError, RuntimeError) as exc:
+                    item.update(verified=False, error=str(exc))
+                    break
+        return result
+
+    @mcp.tool()
+    async def x4_find_best_crew(
+        role: str = "manager", min_stars: float = 0.0, limit: int = 10, include_assigned: bool = True,
+    ) -> dict[str, Any]:
+        """Rank manager/pilot/service/marine candidates. Only entity_id is valid for assign_crew_post."""
+        if role not in ("manager", "pilot", "service", "marine") or not 0 <= min_stars <= 5 or not 1 <= limit <= 100:
+            raise ToolError("use manager/pilot/service/marine, min_stars 0..5, limit 1..100")
+        return await _call("best_crew", dict(role=role, min_stars=min_stars, limit=limit,
+                                             include_assigned=include_assigned), 30)
+
+    @mcp.tool()
+    async def x4_blueprint_tracker(
+        faction: str = "", category: str = "modules", target_macros: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Blueprint catalogue: modules/ships/equipment/all. Remaining credits = funding shortfall."""
+        if category not in ("modules", "ships", "equipment", "all"):
+            raise ToolError("category must be modules, ships, equipment or all")
+        snap = await _call("blueprint_snapshot", dict(faction=faction, category=category), 30)
+        rates = get_bridge().analytics.brief()["cr_per_hour"]
+        rate = rates["balance"] if rates["balance"] is not None else rates["trades"]
+        return strategy.blueprints(snap, target_macros, rate)
 
     @mcp.tool()
     async def x4_status() -> dict[str, Any]:

@@ -158,7 +158,7 @@ local function parse_md_event(param)
         return "md_event", { raw = param }
     end
     local fields = {}
-    for field in param:gmatch("[^|]+") do
+    for field in (param .. "|"):gmatch("(.-)|") do
         fields[#fields + 1] = field
     end
     local name = table.remove(fields, 1) or "md_event"
@@ -171,6 +171,10 @@ local function parse_md_event(param)
         data = { id = fields[1] }
     elseif name == "trade_completed" then
         data = { ware = fields[1], buyer = fields[2], seller = fields[3] }
+        if fields[7] then
+            data.amount, data.unit_price = tonumber(fields[4]), tonumber(fields[5])
+            data.player_buyer, data.player_seller = fields[6] == "1", fields[7] == "1"
+        end
     elseif name == "ui_triggered" then
         data = { control = fields[1] }
     else
