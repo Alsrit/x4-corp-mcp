@@ -367,7 +367,7 @@ function M.give_order(params)
         ok_cr, order_idx = call_global("CreateOrder", luaid, order_id, is_default)
     end
     order_idx = ok_cr and as_number(order_idx) or nil
-    if not ok_cr or not order_idx or order_idx == 0 then
+    if not ok_cr or not order_idx or (not is_default and order_idx == 0) then
         return {
             ok = false,
             verified = false,
