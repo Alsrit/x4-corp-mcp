@@ -20,6 +20,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 
+from . import compact
 from . import mods as mods_parser
 from . import plans as plans_builder
 from .bridge import (
@@ -34,9 +35,30 @@ BRIDGE_HOST = os.environ.get("X4CORP_BRIDGE_HOST", "127.0.0.1")
 BRIDGE_PORT = int(os.environ.get("X4CORP_BRIDGE_PORT", "8765"))
 MCP_HOST = os.environ.get("X4CORP_MCP_HOST", "127.0.0.1")
 MCP_PORT = int(os.environ.get("X4CORP_MCP_PORT", "8766"))
+MCP_PROFILE = os.environ.get("X4CORP_PROFILE", "full").lower().strip()
 AUDIT_PATH = os.environ.get("X4CORP_AUDIT_LOG") or None
 
+CORE_TOOLS = frozenset({
+    "x4_brief",
+    "x4_list_fleets",
+    "x4_list_stations",
+    "x4_ship_get_orders",
+    "x4_ship_give_order",
+    "x4_ship_manage_orders",
+    "x4_fleet_assign",
+    "x4_get_station_economy",
+    "x4_station_set_ware_policy",
+    "x4_station_transfer_funds",
+    "x4_market_scan",
+    "x4_trade_execute",
+    "x4_sector_tactical_snapshot",
+    "x4_order_capabilities",
+    "x4_catalog_search",
+    "x4_batch_fleet_order",
+})
+
 _bridge: X4BridgeServer | None = None
+_brief_cache: dict[str, Any] = {"fp": None, "next_since": 0}
 _catalog_cache: dict[str, Any] = {"at": 0.0, "data": None, "error": None}
 _mods_cache: dict[str, Any] = {"at": 0.0, "data": None}
 CATALOG_TTL = 300.0
@@ -105,7 +127,11 @@ def _mods_summary() -> dict[str, Any]:
     }
 
 
-def build_server() -> MCPServer:
+def build_server(profile: str | None = None) -> MCPServer:
+    active_profile = (profile or MCP_PROFILE or "full").lower().strip()
+    if active_profile not in {"full", "core"}:
+        raise ValueError("profile must be full or core")
+
     @contextlib.asynccontextmanager
     async def lifespan(_server: MCPServer) -> AsyncIterator[dict[str, Any]]:
         global _bridge
@@ -126,13 +152,81 @@ def build_server() -> MCPServer:
         name="x4-corp-mcp",
         version="0.1.0",
         instructions=(
-            "Full-control X4: Foundations 9.00+ corporation command server (read, write, "
-            "fleets, orders, shipyards, station construction, economy, rules, crew, research "
-            "and batch operations). The game must be running with the x4corp extension and "
-            "Protected UI Mode disabled."
+            "X4: Foundations 9.00+ corporation MCP. Start with x4_brief; fetch details by ID. "
+            "Requires x4corp mod and Protected UI Mode off."
         ),
         lifespan=lifespan,
     )
+
+    @mcp.tool()
+    async def x4_brief(since: int | None = None, limit: int = 5) -> dict[str, Any]:
+        """Compact corporation snapshot (money, counts, top ships/stations, events). Pass since for delta."""
+        bridge = get_bridge()
+        bstat = bridge.status()
+        connected = bool(bstat.get("connected"))
+        ticking = bool(bstat.get("ticking"))
+        if not connected or not ticking:
+            return {
+                "ok": False,
+                "connected": connected,
+                "ticking": ticking,
+                "last_error": bstat.get("last_error"),
+            }
+
+        lim = max(1, min(int(limit), 25))
+        ev_since = int(since) if since is not None else 0
+        ev_res = bridge.events(limit=lim, since=ev_since)
+        events_raw = ev_res.get("events") if isinstance(ev_res, dict) else []
+        next_since = ev_res.get("next_since", ev_since) if isinstance(ev_res, dict) else ev_since
+
+        ov_raw = await _call("empire_overview", timeout=10.0)
+        ov = ov_raw.get("overview") if isinstance(ov_raw, dict) and isinstance(ov_raw.get("overview"), dict) else (ov_raw if isinstance(ov_raw, dict) else {})
+        fleets_raw = await _call("list_fleets", {"limit": lim}, timeout=15.0)
+        stations_raw = await _call("list_stations", {"limit": lim}, timeout=15.0)
+
+        fleets_c = compact.compact_fleets(fleets_raw, limit=lim, detail="compact")
+        stations_c = compact.compact_stations(stations_raw, limit=lim, detail="compact")
+
+        compact_events = []
+        if isinstance(events_raw, list):
+            for e in events_raw[:lim]:
+                if isinstance(e, dict):
+                    compact_events.append({
+                        "seq": e.get("seq"),
+                        "name": e.get("name"),
+                        "t": e.get("game_time"),
+                    })
+
+        payload: dict[str, Any] = {
+            "ok": True,
+            "connected": True,
+            "ticking": True,
+            "game_time": ov.get("game_time"),
+            "money": ov.get("money"),
+            "counts": {
+                "ships": ov.get("ships", 0),
+                "stations": ov.get("stations", 0),
+                "builds": ov.get("ship_build_tasks", 0),
+                "alerts": ov.get("alerts", 0),
+            },
+            "ships": fleets_c.get("ships", []) if isinstance(fleets_c, dict) else [],
+            "stations": stations_c.get("stations", []) if isinstance(stations_c, dict) else [],
+            "events": compact_events,
+            "next_since": next_since,
+        }
+        fp = compact.brief_fingerprint(payload)
+        prev_fp = _brief_cache.get("fp")
+        _brief_cache["fp"] = fp
+        _brief_cache["next_since"] = next_since
+
+        if since is not None and prev_fp == fp and not compact_events:
+            return {
+                "ok": True,
+                "unchanged": True,
+                "game_time": payload["game_time"],
+                "next_since": next_since,
+            }
+        return payload
 
     @mcp.tool()
     async def x4_status() -> dict[str, Any]:
@@ -174,28 +268,28 @@ def build_server() -> MCPServer:
         return result
 
     @mcp.tool()
-    async def x4_list_fleets(limit: int = 200) -> dict[str, Any]:
-        """List player ships with commander grouping (read-only snapshot)."""
+    async def x4_list_fleets(limit: int = 25, detail: str = "compact") -> dict[str, Any]:
+        """List player ships (detail: compact or full)."""
         limit = max(1, min(int(limit), 1000))
         result = await _call("list_fleets", {"limit": limit}, timeout=30.0)
         if isinstance(result, dict) and result.get("ok") is False:
             raise RuntimeError(str(result.get("error")))
-        return result
+        return compact.compact_fleets(result, limit=limit, detail=detail)
 
     @mcp.tool()
-    async def x4_list_stations(limit: int = 200) -> dict[str, Any]:
-        """List player stations with module counts (read-only snapshot)."""
+    async def x4_list_stations(limit: int = 25, detail: str = "compact") -> dict[str, Any]:
+        """List player stations (detail: compact or full)."""
         limit = max(1, min(int(limit), 1000))
         result = await _call("list_stations", {"limit": limit}, timeout=30.0)
         if isinstance(result, dict) and result.get("ok") is False:
             raise RuntimeError(str(result.get("error")))
-        return result
+        return compact.compact_stations(result, limit=limit, detail=detail)
 
     @mcp.tool()
     async def x4_catalog_search(
         query: str = "",
         kind: str = "all",
-        limit: int = 50,
+        limit: int = 15,
     ) -> dict[str, Any]:
         """Search the live catalog: orders, wares, factions and sectors.
 
@@ -273,11 +367,12 @@ def build_server() -> MCPServer:
         return mods_parser.inspect_mods(game_dir, debuglog=debuglog)
 
     @mcp.tool()
-    async def x4_ship_get_orders(ship_id: str) -> dict[str, Any]:
-        """Inspect a ship's default behavior and queued orders with live parameters."""
+    async def x4_ship_get_orders(ship_id: str, detail: str = "compact") -> dict[str, Any]:
+        """Inspect a ship's default behavior and queued orders (detail: compact or full)."""
         if not str(ship_id).strip():
             raise ValueError("ship_id must be non-empty")
-        return await _call("get_orders", {"ship_id": str(ship_id).strip()}, object_id=ship_id)
+        res = await _call("get_orders", {"ship_id": str(ship_id).strip()}, object_id=ship_id)
+        return compact.compact_orders(res, detail=detail)
 
     @mcp.tool()
     async def x4_ship_give_order(
@@ -367,16 +462,17 @@ def build_server() -> MCPServer:
         return await _call("trigger_autosave", {}, timeout=15.0)
 
     @mcp.tool()
-    async def x4_get_station_economy(station_id: str) -> dict[str, Any]:
-        """Inspect station account/budgets, ware buy/sell policies, prices, limits and production modules."""
+    async def x4_get_station_economy(station_id: str, detail: str = "compact") -> dict[str, Any]:
+        """Inspect station account, budgets and ware policies (detail: compact or full)."""
         if not str(station_id).strip():
             raise ValueError("station_id must be non-empty")
-        return await _call(
+        res = await _call(
             "get_station_economy",
             {"station_id": str(station_id).strip()},
             timeout=20.0,
             object_id=station_id,
         )
+        return compact.compact_station_economy(res, detail=detail)
 
     @mcp.tool()
     async def x4_station_set_ware_policy(
@@ -463,18 +559,22 @@ def build_server() -> MCPServer:
         ware: str | None = None,
         sector: str | None = None,
         offer_type: str = "all",
-        limit: int = 50,
+        limit: int = 10,
+        detail: str = "compact",
     ) -> dict[str, Any]:
-        """Scan known trade offers in the galaxy, optionally filtered by ware, sector and buy/sell."""
+        """Scan top trade offers filtered by ware, sector and buy/sell (detail: compact or full)."""
         ot = offer_type.lower().strip()
         if ot not in {"all", "buy", "sell"}:
             raise ValueError("offer_type must be all, buy or sell")
-        payload: dict[str, Any] = {"offer_type": ot, "limit": max(1, min(int(limit), 500))}
+        lim = max(1, min(int(limit), 500))
+        fetch_lim = max(lim, 50) if detail == "compact" else lim
+        payload: dict[str, Any] = {"offer_type": ot, "limit": fetch_lim}
         if ware:
             payload["ware"] = ware.strip()
         if sector:
             payload["sector"] = sector.strip()
-        return await _call("market_scan", payload, timeout=20.0)
+        res = await _call("market_scan", payload, timeout=20.0)
+        return compact.compact_market_scan(res, limit=lim, detail=detail)
 
     @mcp.tool()
     async def x4_list_rules() -> dict[str, Any]:
@@ -593,18 +693,26 @@ def build_server() -> MCPServer:
         return await _call("manage_responses", payload, timeout=15.0, object_id=object_id)
 
     @mcp.tool()
-    async def x4_get_crew(object_id: str) -> dict[str, Any]:
-        """Inspect NPCs (pilot, manager, crew) and people capacity of a ship or station."""
-        return await _call("get_crew", {"object_id": str(object_id).strip()}, timeout=15.0)
+    async def x4_get_crew(object_id: str, detail: str = "compact") -> dict[str, Any]:
+        """Inspect NPCs and crew counts of a ship or station (detail: compact or full)."""
+        res = await _call("get_crew", {"object_id": str(object_id).strip()}, timeout=15.0)
+        return compact.compact_crew(res, detail=detail)
 
     @mcp.tool()
-    async def x4_get_logbook(limit: int = 30, start_idx: int = 1, category: str = "all") -> dict[str, Any]:
-        """Read entries from the player's in-game logbook (all/general/missions/news/alerts/upkeep/tips)."""
-        return await _call(
+    async def x4_get_logbook(
+        limit: int = 15,
+        start_idx: int = 1,
+        category: str = "all",
+        detail: str = "compact",
+    ) -> dict[str, Any]:
+        """Read player logbook entries (detail: compact or full)."""
+        lim = max(1, min(int(limit), 200))
+        res = await _call(
             "get_logbook",
-            {"limit": max(1, min(int(limit), 200)), "start_idx": max(1, int(start_idx)), "category": category},
+            {"limit": lim, "start_idx": max(1, int(start_idx)), "category": category},
             timeout=15.0,
         )
+        return compact.compact_logbook(res, limit=lim, detail=detail)
 
     @mcp.tool()
     async def x4_get_sector_intel(sector_id: str) -> dict[str, Any]:
@@ -925,26 +1033,35 @@ def build_server() -> MCPServer:
     @mcp.tool()
     async def x4_sector_tactical_snapshot(
         sector_id: str,
-        limit: int = 100,
+        limit: int = 20,
+        detail: str = "compact",
     ) -> dict[str, Any]:
-        """Tactical snapshot of detected ships and stations in a sector (ID, owner, class, relation, hull/shield)."""
-        return await _call(
+        """Tactical snapshot of detected ships/stations in a sector (detail: compact or full)."""
+        lim = max(1, min(int(limit), 300))
+        res = await _call(
             "sector_tactical_snapshot",
-            {"sector_id": str(sector_id).strip(), "limit": max(1, min(int(limit), 300))},
+            {"sector_id": str(sector_id).strip(), "limit": max(lim, 50) if detail == "compact" else lim},
             timeout=20.0,
         )
+        return compact.compact_tactical_snapshot(res, limit=lim, detail=detail)
 
     @mcp.tool()
     async def x4_order_capabilities(
         ship_id: str,
-        limit: int = 100,
+        limit: int = 25,
+        include_internal: bool = False,
+        detail: str = "compact",
     ) -> dict[str, Any]:
-        """Return all vanilla and modded orders actually selectable for a specific ship (IsOrderSelectableFor)."""
-        return await _call(
+        """List orders selectable for a ship via IsOrderSelectableFor (excludes internal by default)."""
+        lim = max(1, min(int(limit), 300))
+        res = await _call(
             "order_capabilities",
-            {"ship_id": str(ship_id).strip(), "limit": max(1, min(int(limit), 300))},
+            {"ship_id": str(ship_id).strip(), "limit": max(lim, 120) if detail == "compact" else lim},
             timeout=20.0,
             object_id=ship_id,
+        )
+        return compact.compact_order_capabilities(
+            res, limit=lim, include_internal=include_internal, detail=detail
         )
 
     # ------------------------------ Pack C: Combat, Research & CEO Batch Ops
@@ -1151,6 +1268,35 @@ def build_server() -> MCPServer:
         if isinstance(result, dict) and result.get("ok") is False:
             return result
         return result
+
+    # Apply profile filter, strip verbose schema titles/outputSchema, and minify TextContent JSON
+    tm = getattr(mcp, "_tool_manager", None)
+    if tm is not None and hasattr(tm, "_tools"):
+        if active_profile == "core":
+            for name in list(tm._tools.keys()):
+                if name not in CORE_TOOLS:
+                    del tm._tools[name]
+        for tool in tm._tools.values():
+            if isinstance(tool.parameters, dict):
+                tool.parameters = compact.strip_schema_titles(tool.parameters)
+            tool.output_schema = None
+
+        orig_call_tool = tm.call_tool
+
+        async def _compact_call_tool(
+            name: str,
+            arguments: dict[str, Any],
+            context: Any = None,
+            convert_result: bool = False,
+        ) -> Any:
+            res = await orig_call_tool(name, arguments, context=context, convert_result=convert_result)
+            if convert_result and hasattr(res, "content") and hasattr(res, "structured_content"):
+                sc = res.structured_content
+                if isinstance(sc, dict) and not getattr(res, "is_error", False):
+                    return compact.make_tool_result(sc)
+            return res
+
+        tm.call_tool = _compact_call_tool  # type: ignore[method-assign]
 
     return mcp
 

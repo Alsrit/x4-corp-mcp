@@ -232,6 +232,34 @@ function M.station_set_ware_policy(params)
         end
     end
 
+    -- Ensure trade ware is registered on trade/mining stations that have no production modules
+    if params.remove_trade_ware == true then
+        if ffi then
+            pcall(ffi.cdef, "void RemoveTradeWare(uint64_t containerid, const char* wareid);")
+        end
+        apply("remove_trade_ware", call_c, "RemoveTradeWare", stid, ware)
+    elseif params.add_trade_ware == true or params.buyable == true or params.sellable == true then
+        local ok_tw, tw, pr, rs = call_global("GetComponentData", stid, "tradewares", "products", "resources")
+        local present = false
+        local function has_ware(tbl)
+            if type(tbl) ~= "table" then return false end
+            if tbl[ware] ~= nil then return true end
+            for _, v in pairs(tbl) do
+                if v == ware then return true end
+            end
+            return false
+        end
+        if ok_tw and (has_ware(tw) or has_ware(pr) or has_ware(rs)) then
+            present = true
+        end
+        if not present then
+            if ffi then
+                pcall(ffi.cdef, "void AddTradeWare(uint64_t containerid, const char* wareid);")
+            end
+            apply("add_trade_ware", call_c, "AddTradeWare", stid, ware)
+        end
+    end
+
     for _, side in ipairs({ "buy", "sell" }) do
         local buy = side == "buy"
         local allowed = side .. "able"

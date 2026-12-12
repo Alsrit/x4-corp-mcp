@@ -63,10 +63,11 @@ async def test_stage2_and_stage4_tools_over_bridge(tmp_path) -> None:
         assert bridge.status()["connected"]
 
         mcp = srv.build_server()
-        # Verify all 58 tools are registered (full 100% + Sol/DeepSeek audit suite)
+        # Verify all 59 tools are registered (full 100% + Sol/DeepSeek audit + x4_brief)
         tools = {t.name for t in await mcp.list_tools()}
-        assert len(tools) == 58
+        assert len(tools) == 59
         for expected in (
+            "x4_brief",
             "x4_ship_get_orders",
             "x4_ship_give_order",
             "x4_ship_manage_orders",

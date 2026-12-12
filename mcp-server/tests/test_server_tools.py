@@ -52,3 +52,16 @@ async def test_status_tool_merges_game_and_mods(monkeypatch):
     payload = result.structured_content
     assert payload["game"]["status"]["player_name"] == "Tester"
     assert payload["bridge"]["ticking"] is True
+    # Verify minified JSON without indent=2 newlines
+    assert "\n" not in result.content[0].text
+
+
+async def test_core_profile_and_trimmed_schemas():
+    core = build_server(profile="core")
+    tools = await core.list_tools()
+    assert len(tools) == 16
+    assert any(t.name == "x4_brief" for t in tools)
+    for t in tools:
+        assert t.output_schema is None
+        assert "title" not in (t.input_schema or {})
+
