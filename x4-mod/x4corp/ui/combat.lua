@@ -232,7 +232,7 @@ function M.ship_deploy_object(params)
                 y = tonumber(params.y) or 0,
                 z = tonumber(params.z) or 0,
             },
-            object = macro,
+            objectstodeploy = { macro },
         },
         is_default = false,
         enable = true,

@@ -377,15 +377,28 @@ function M.give_order(params)
         }
     end
 
-    local target_idx = is_default and "default" or order_idx
+    local target_idx = is_default and "planneddefault" or order_idx
 
     -- 3. SetOrderParam for any supplied parameters
     local applied, param_errors = apply_order_params(luaid, target_idx, params.params)
+    if is_default and #param_errors > 0 then
+        -- Fallback to "default" only if "planneddefault" wasn't populated
+        local ok_fb, fb_errs = apply_order_params(luaid, "default", params.params)
+        if #fb_errs < #param_errors then
+            applied, param_errors = ok_fb, fb_errs
+        end
+    end
 
-    -- 4. Enable order
+    -- 4. Enable order (only if there were no parameter errors)
     local enable_ok = true
     local enable_err = nil
-    if is_default then
+    if #param_errors > 0 then
+        enable_ok = false
+        enable_err = "aborted enable due to parameter errors: " .. table.concat(param_errors, "; ")
+        if not is_default then
+            call_c("RemoveOrder2", luaid, order_idx, false, false, false)
+        end
+    elseif is_default then
         local ok_en, res_en = call_c("EnablePlannedDefaultOrder", luaid, false)
         enable_ok = ok_en and (res_en ~= false)
         if not ok_en then enable_err = tostring(res_en) end
@@ -395,10 +408,10 @@ function M.give_order(params)
         if not ok_en then enable_err = tostring(res_en) end
     end
 
-    -- 5. Read-after-write verification
+    -- 5. Read-after-write verification (strict match on order_idx / queueidx)
     local snapshot = M.get_orders({ ship_id = ship_id })
     local verified = false
-    if snapshot.ok then
+    if snapshot.ok and #param_errors == 0 then
         if is_default then
             verified = snapshot.default_order ~= nil and snapshot.default_order.id == order_id
         else
@@ -406,14 +419,6 @@ function M.give_order(params)
                 if o.orderdef == order_id and (o.index == order_idx or o.queueidx == order_idx) then
                     verified = true
                     break
-                end
-            end
-            if not verified then
-                for _, o in ipairs(snapshot.orders or {}) do
-                    if o.orderdef == order_id then
-                        verified = true
-                        break
-                    end
                 end
             end
         end
@@ -528,7 +533,7 @@ function M.fleet_assign(params)
             order_params.assignment = params.assignment
         end
         if params.group then
-            order_params.group = tonumber(params.group)
+            order_params.subordinategroup = tonumber(params.group)
         end
         local res = M.give_order({
             ship_id = ship_id,

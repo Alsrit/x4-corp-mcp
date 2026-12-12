@@ -102,6 +102,7 @@ class X4BridgeServer:
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._ids = itertools.count(1)
         self._object_locks: dict[str, asyncio.Lock] = {}
+        self._op_cache: dict[str, dict[str, Any]] = {}
 
         self._events: deque[EventRecord] = deque(maxlen=event_buffer)
         self._event_seq = 0
@@ -302,17 +303,35 @@ class X4BridgeServer:
         *,
         timeout: float | None = None,
         object_id: str | int | None = None,
+        operation_id: str | None = None,
     ) -> Any:
         """Send one request and await the matching response.
 
         ``object_id`` serialises calls that touch the same game object, so a
         second mutation cannot overtake an in-flight read-after-write check.
+        ``operation_id`` provides idempotency: a repeated call with the same
+        ``operation_id`` returns the cached outcome instead of duplicating
+        financial transfers, ship orders or plot reservations.
         """
+        if operation_id:
+            cached = self._op_cache.get(operation_id)
+            if cached is not None:
+                return {**cached, "idempotent_replay": True}
+
+        async def _run() -> Any:
+            res = await self._request_unlocked(method, params, timeout)
+            if operation_id and isinstance(res, dict):
+                if len(self._op_cache) > 500:
+                    oldest = next(iter(self._op_cache))
+                    self._op_cache.pop(oldest, None)
+                self._op_cache[operation_id] = dict(res)
+            return res
+
         if object_id is not None:
             lock = self._object_locks.setdefault(str(object_id), asyncio.Lock())
             async with lock:
-                return await self._request_unlocked(method, params, timeout)
-        return await self._request_unlocked(method, params, timeout)
+                return await _run()
+        return await _run()
 
     async def _request_unlocked(
         self,

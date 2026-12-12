@@ -63,9 +63,9 @@ async def test_stage2_and_stage4_tools_over_bridge(tmp_path) -> None:
         assert bridge.status()["connected"]
 
         mcp = srv.build_server()
-        # Verify all 53 tools are registered (full 100% suite)
+        # Verify all 58 tools are registered (full 100% + Sol/DeepSeek audit suite)
         tools = {t.name for t in await mcp.list_tools()}
-        assert len(tools) == 53
+        assert len(tools) == 58
         for expected in (
             "x4_ship_get_orders",
             "x4_ship_give_order",
@@ -111,6 +111,11 @@ async def test_stage2_and_stage4_tools_over_bridge(tmp_path) -> None:
             "x4_batch_fleet_order",
             "x4_batch_rename",
             "x4_batch_station_policy",
+            "x4_station_project",
+            "x4_shipyard_quote",
+            "x4_trade_execute",
+            "x4_sector_tactical_snapshot",
+            "x4_order_capabilities",
         ):
             assert expected in tools
 
@@ -122,8 +127,20 @@ async def test_stage2_and_stage4_tools_over_bridge(tmp_path) -> None:
         assert r3["name"] == "Scout Alpha"
         r4 = await bridge.request("get_station_economy", {"station_id": "202"}, object_id="202")
         assert r4["account"]["money"] == 5000
-        r5 = await bridge.request("station_transfer_funds", {"station_id": "202", "amount": 1000, "direction": "to_station"}, object_id="202")
+        r5 = await bridge.request(
+            "station_transfer_funds",
+            {"station_id": "202", "amount": 1000, "direction": "to_station"},
+            object_id="202",
+            operation_id="op-tx-1",
+        )
         assert r5["verified"] is True
+        r5_replay = await bridge.request(
+            "station_transfer_funds",
+            {"station_id": "202", "amount": 1000, "direction": "to_station"},
+            object_id="202",
+            operation_id="op-tx-1",
+        )
+        assert r5_replay["idempotent_replay"] is True
         r6 = await bridge.request("market_scan", {"ware": "energycells"})
         assert r6["count"] == 1
         r7 = await bridge.request("list_rules", {})

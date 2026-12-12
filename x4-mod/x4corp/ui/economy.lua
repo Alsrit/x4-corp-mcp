@@ -32,7 +32,7 @@ end
 local function normalize_id(id)
     local st = get_state()
     if st and st.normalize_id then return st.normalize_id(id) end
-    return id ~= nil and tostring(id) or nil
+    return id ~= nil and tostring(id):gsub("ULL$", ""):gsub("LL$", "") or nil
 end
 
 local function as_number(v)
@@ -61,6 +61,22 @@ local function call_c(name, ...)
         return false, "C." .. name .. " unavailable"
     end
     return pcall(fn, ...)
+end
+
+local function id_from_lua(id)
+    if id == nil then return nil end
+    local ok, converted = call_global("ConvertIDTo64Bit", id)
+    return normalize_id(ok and converted or id)
+end
+
+local function read_stock_limit(station, ware)
+    local count = C.GetNumContainerStockLimitOverrides(station)
+    if count == 0 then return nil end
+    local buf = ffi.new("UIWareInfo[?]", count)
+    local got = C.GetContainerStockLimitOverrides(buf, count, station)
+    for i = 0, math.min(count, got) - 1 do
+        if ffi.string(buf[i].ware) == ware then return as_number(buf[i].amount) end
+    end
 end
 
 local function read_ware_policy(stid, ware)
@@ -93,7 +109,13 @@ local function read_ware_policy(stid, ware)
     if ok_sl then info.sell_limit = as_number(sl) end
 
     local ok_slo, slo = call_global("HasContainerStockLimitOverride", stid, ware)
-    if ok_slo then info.stock_limit_override = (slo == true) end
+    if ok_slo then
+        info.stock_limit_override = (slo == true)
+        if info.stock_limit_override then
+            local ok_limit, limit = pcall(read_stock_limit, stid, ware)
+            if ok_limit then info.stock_limit = limit end
+        end
+    end
 
     local ok_trb, trb = call_c("GetContainerTradeRuleID", stid, "buy", ware)
     if ok_trb then info.buy_trade_rule_id = as_number(trb) end
@@ -188,56 +210,70 @@ function M.station_set_ware_policy(params)
     if not station_id or type(ware) ~= "string" or ware == "" then
         return { ok = false, error = "station_id and ware are required" }
     end
+    for _, field in ipairs({ "buy_price", "sell_price", "stock_limit" }) do
+        if params[field] ~= nil and params["clear_" .. field] ~= true then
+            local value = tonumber(params[field])
+            if not value or value < 0 or value % 1 ~= 0 then
+                return { ok = false, error = field .. " must be a nonnegative integer" }
+            end
+        end
+    end
     local stid = to_64bit_id(station_id)
     local applied = {}
     local errors = {}
+    local expected = {}
 
-    if params.buyable ~= nil then
-        local ok, err = call_c("SetContainerWareIsBuyable", stid, ware, params.buyable == true)
-        if ok then applied[#applied + 1] = "buyable" else errors[#errors + 1] = tostring(err) end
+    local function apply(field, call, fn, ...)
+        local ok, value = call(fn, ...)
+        if ok and value ~= false then
+            applied[#applied + 1] = field
+        else
+            errors[#errors + 1] = field .. ": " .. tostring(value)
+        end
     end
-    if params.sellable ~= nil then
-        local ok, err = call_c("SetContainerWareIsSellable", stid, ware, params.sellable == true)
-        if ok then applied[#applied + 1] = "sellable" else errors[#errors + 1] = tostring(err) end
-    end
-    if params.clear_buy_price == true then
-        local ok, err = call_global("ClearContainerWarePriceOverride", stid, ware, true)
-        if ok then applied[#applied + 1] = "clear_buy_price" else errors[#errors + 1] = tostring(err) end
-    elseif params.buy_price ~= nil then
-        local ok, err = call_global("SetContainerWarePriceOverride", stid, ware, true, tonumber(params.buy_price))
-        if ok then applied[#applied + 1] = "buy_price" else errors[#errors + 1] = tostring(err) end
-    end
-    if params.clear_sell_price == true then
-        local ok, err = call_global("ClearContainerWarePriceOverride", stid, ware, false)
-        if ok then applied[#applied + 1] = "clear_sell_price" else errors[#errors + 1] = tostring(err) end
-    elseif params.sell_price ~= nil then
-        local ok, err = call_global("SetContainerWarePriceOverride", stid, ware, false, tonumber(params.sell_price))
-        if ok then applied[#applied + 1] = "sell_price" else errors[#errors + 1] = tostring(err) end
+
+    for _, side in ipairs({ "buy", "sell" }) do
+        local buy = side == "buy"
+        local allowed = side .. "able"
+        if params[allowed] ~= nil then
+            expected[allowed] = params[allowed] == true
+            apply(allowed, call_c, buy and "SetContainerWareIsBuyable" or "SetContainerWareIsSellable",
+                stid, ware, expected[allowed])
+        end
+        local price = side .. "_price"
+        local clear = "clear_" .. price
+        if params[clear] == true then
+            expected[price .. "_override"] = false
+            apply(clear, call_global, "ClearContainerWarePriceOverride", stid, ware, buy)
+        elseif params[price] ~= nil then
+            expected[price] = tonumber(params[price])
+            expected[price .. "_override"] = true
+            apply(price, call_global, "SetContainerWarePriceOverride", stid, ware, buy, expected[price])
+        end
     end
     if params.clear_stock_limit == true then
-        local ok, err = call_global("ClearContainerStockLimitOverride", stid, ware)
-        if ok then applied[#applied + 1] = "clear_stock_limit" else errors[#errors + 1] = tostring(err) end
+        expected.stock_limit_override = false
+        apply("clear_stock_limit", call_global, "ClearContainerStockLimitOverride", stid, ware)
     elseif params.stock_limit ~= nil then
-        local ok, err = call_global("SetContainerStockLimitOverride", stid, ware, tonumber(params.stock_limit))
-        if ok then applied[#applied + 1] = "stock_limit" else errors[#errors + 1] = tostring(err) end
+        expected.stock_limit = tonumber(params.stock_limit)
+        expected.stock_limit_override = true
+        apply("stock_limit", call_global, "SetContainerStockLimitOverride", stid, ware, expected.stock_limit)
     end
     if params.trade_rule_id ~= nil then
         local rtype = tostring(params.trade_rule_type or "buy")
-        local ok, err = call_c("SetContainerTradeRule", stid, tonumber(params.trade_rule_id), rtype, ware, true)
-        if ok then applied[#applied + 1] = "trade_rule" else errors[#errors + 1] = tostring(err) end
+        apply("trade_rule", call_c, "SetContainerTradeRule", stid, tonumber(params.trade_rule_id), rtype, ware, true)
     end
 
     local after = read_ware_policy(stid, ware)
+    for field, value in pairs(expected) do
+        if after[field] ~= value then
+            errors[#errors + 1] = field .. ": expected " .. tostring(value) .. ", got " .. tostring(after[field])
+        end
+    end
     local verified = #errors == 0 and #applied > 0
-    if params.buyable ~= nil and after.buyable ~= nil then
-        verified = verified and (after.buyable == (params.buyable == true))
-    end
-    if params.sellable ~= nil and after.sellable ~= nil then
-        verified = verified and (after.sellable == (params.sellable == true))
-    end
 
     return {
-        ok = #errors == 0 and verified,
+        ok = verified,
         verified = verified,
         station_id = normalize_id(station_id),
         ware = ware,
@@ -326,49 +362,96 @@ function M.station_set_budget(params)
     }
 end
 
+local function scan_market(ware, sector_filter, offer_type, limit, station_id)
+    local offers, seen = {}, {}
+    local total = 0
+    local function collect(list, sector, station)
+        for _, item in pairs(list) do
+            if #offers >= limit then break end
+            total = total + 1
+            local id
+            if type(item) == "table" then
+                id = item.id
+            else
+                id = item
+                item = GetTradeData(id)
+            end
+            local offer_id = id_from_lua(id)
+            if type(item) == "table" and item.ware and offer_id and offer_id ~= "0" and not seen[offer_id] then
+                local kind = item.isbuyoffer and "buy" or "sell"
+                if (not ware or item.ware == ware) and (offer_type == "all" or offer_type == kind) then
+                    seen[offer_id] = true
+                    offers[#offers + 1] = {
+                        offer_id = offer_id,
+                        ware = item.ware,
+                        type = kind,
+                        price = as_number(item.price),
+                        amount = as_number(item.amount),
+                        station = id_from_lua(item.station or station),
+                        sector = sector,
+                        owner = item.owner,
+                    }
+                end
+            end
+        end
+    end
+
+    local function scan_station(station, sector)
+        if ware then
+            if offer_type ~= "sell" then
+                collect(GetTradesForWare(station, ware, true), sector, station)
+            end
+            if offer_type ~= "buy" and #offers < limit then
+                collect(GetTradesForWare(station, ware, false), sector, station)
+            end
+        else
+            collect(GetTradeList(station), sector, station)
+        end
+    end
+
+    local function matches_sector(name, id)
+        return not sector_filter or id == sector_filter
+            or (name and name:lower():find(sector_filter, 1, true) ~= nil)
+    end
+
+    if station_id then
+        local station = to_64bit_id(station_id)
+        local name, id = GetComponentData(station, "sector", "sectorid")
+        if matches_sector(name, id_from_lua(id)) then scan_station(station, name) end
+    else
+        for _, cluster in pairs(GetClusters(true)) do
+            for _, sector in pairs(GetSectors(cluster)) do
+                if #offers >= limit then break end
+                local name = GetComponentData(sector, "name")
+                if matches_sector(name, id_from_lua(sector)) then
+                    for _, station in pairs(GetContainedStations(sector, true)) do
+                        if #offers >= limit then break end
+                        scan_station(station, name)
+                        local storage = GetComponentData(station, "buildstorage")
+                        if storage and #offers < limit and id_from_lua(storage) ~= "0" then
+                            scan_station(storage, name)
+                        end
+                    end
+                end
+            end
+            if #offers >= limit then break end
+        end
+    end
+    return offers, total
+end
+
 function M.market_scan(params)
     params = params or {}
     local ware_filter = type(params.ware) == "string" and params.ware ~= "" and params.ware:lower() or nil
     local sector_filter = type(params.sector) == "string" and params.sector ~= "" and params.sector:lower() or nil
     local offer_type = type(params.offer_type) == "string" and params.offer_type:lower() or "all"
-    local limit = tonumber(params.limit) or 50
-    if limit > 500 then limit = 500 end
-
-    local ok_tl, list
-    if ware_filter then
-        ok_tl, list = call_global("GetTradesForWare", ware_filter)
-    end
-    if not ok_tl or type(list) ~= "table" then
-        ok_tl, list = call_global("GetTradeList")
-    end
-    if not ok_tl or type(list) ~= "table" then
-        return { ok = false, error = "GetTradeList unavailable", offers = {}, count = 0 }
+    local limit = math.max(1, math.min(500, math.floor(tonumber(params.limit) or 50)))
+    if offer_type ~= "all" and offer_type ~= "buy" and offer_type ~= "sell" then
+        return { ok = false, error = "offer_type must be all, buy or sell" }
     end
 
-    local offers = {}
-    for _, item in ipairs(list) do
-        if #offers >= limit then break end
-        if type(item) == "table" then
-            local w = item.ware and tostring(item.ware) or nil
-            local is_buy = item.isbuyoffer == true
-            local kind = is_buy and "buy" or "sell"
-            local sec = item.sector and tostring(item.sector) or ""
-            local ok_w = (not ware_filter) or (w and w:lower() == ware_filter)
-            local ok_s = (not sector_filter) or (sec:lower():find(sector_filter, 1, true) ~= nil)
-            local ok_t = (offer_type == "all") or (offer_type == kind)
-            if ok_w and ok_s and ok_t then
-                offers[#offers + 1] = {
-                    ware = w,
-                    type = kind,
-                    price = as_number(item.price),
-                    amount = as_number(item.amount),
-                    station = item.station and tostring(item.station) or nil,
-                    sector = sec ~= "" and sec or nil,
-                    owner = item.owner and tostring(item.owner) or nil,
-                }
-            end
-        end
-    end
+    local ok, offers, total = pcall(scan_market, ware_filter, sector_filter, offer_type, limit, params.station_id)
+    if not ok then return { ok = false, error = tostring(offers), offers = {}, count = 0 } end
 
     local ware_ref = nil
     if ware_filter then
@@ -382,9 +465,59 @@ function M.market_scan(params)
         ok = true,
         ware_ref = ware_ref,
         count = #offers,
-        total_scanned = #list,
+        total_scanned = total,
         offers = offers,
     }
+end
+
+function M.trade_execute(params)
+    params = params or {}
+    local ship_id, offer_id, amount = params.ship_id, params.offer_id, tonumber(params.amount)
+    if not ship_id or not offer_id or not amount or amount <= 0 or amount > 2147483647 or amount % 1 ~= 0 then
+        return { ok = false, error = "ship_id, offer_id and a positive integer amount are required" }
+    end
+    local ship = to_64bit_id(ship_id)
+    local ok_id, trade_id = call_global("ConvertStringToLuaID", normalize_id(offer_id))
+    if not ok_id or not trade_id then return { ok = false, error = "invalid offer_id" } end
+    local ok_offer, offer = call_global("GetTradeData", trade_id)
+    if not ok_offer or type(offer) ~= "table" or not (offer.ware and offer.station)
+        or not (offer.isbuyoffer or offer.isselloffer) then
+        return { ok = false, error = "trade offer not found" }
+    end
+    local ok_can, can_trade = call_global("CanTradeWith", trade_id, ship, amount, offer.isselloffer == true)
+    if not ok_can or can_trade ~= true then
+        return { ok = false, error = "CanTradeWith rejected the trade: " .. tostring(can_trade) }
+    end
+
+    if type(rawget(_G, "GetTradeOrders")) ~= "function" then
+        return { ok = false, error = "GetTradeOrders unavailable" }
+    end
+    local ok_add, added = call_global("AddTradeToShipQueue", trade_id, ship, amount, false)
+    local queued_id = ok_add and added and id_from_lua(added)
+    if not queued_id or queued_id == "0" then
+        return { ok = false, error = "AddTradeToShipQueue failed: " .. tostring(added) }
+    end
+
+    local ok_after, after = call_global("GetTradeOrders", ship)
+    local result = {
+        ok = false,
+        verified = false,
+        ship_id = normalize_id(ship_id),
+        offer_id = normalize_id(offer_id),
+        amount = amount,
+        queued_trade_id = queued_id,
+    }
+    if ok_after and type(after) == "table" then
+        for _, entry in pairs(after) do
+            if id_from_lua(entry.id) == queued_id and as_number(entry.amount) == amount then
+                result.ok, result.verified = true, true
+                return result
+            end
+        end
+    end
+    result.error = ok_after and "trade was not found in the updated queue"
+        or ("could not verify trade queue: " .. tostring(after))
+    return result
 end
 
 function M.list_rules()
@@ -412,6 +545,8 @@ function M.handle(method, params)
         return M.station_set_budget(params)
     elseif method == "market_scan" then
         return M.market_scan(params)
+    elseif method == "trade_execute" then
+        return M.trade_execute(params)
     elseif method == "list_rules" then
         return M.list_rules()
     end

@@ -100,6 +100,27 @@ function M.get_crew(params)
         end
     end
 
+    local people = {}
+    if ffi and C then
+        local max_p = 64
+        local ok_alloc, pbuf = pcall(ffi.new, "PeopleInfo[?]", max_p)
+        if ok_alloc then
+            local ok_gp, got = call_c("GetPeople2", pbuf, max_p, luaid, true)
+            got = ok_gp and as_number(got) or 0
+            for i = 0, got - 1 do
+                local p = pbuf[i]
+                people[#people + 1] = {
+                    id = cstr(p.id),
+                    name = cstr(p.name),
+                    desc = cstr(p.desc),
+                    amount = as_number(p.amount) or 0,
+                    numtiers = as_number(p.numtiers) or 0,
+                    canhire = p.canhire == true,
+                }
+            end
+        end
+    end
+
     local ok_cap, cap = call_c("GetPeopleCapacity", luaid, "", true)
     return {
         ok = true,
@@ -107,6 +128,8 @@ function M.get_crew(params)
         capacity = ok_cap and as_number(cap) or nil,
         npcs = npcs,
         npc_count = #npcs,
+        people = people,
+        people_groups = #people,
     }
 end
 
@@ -309,25 +332,151 @@ function M.assign_crew_post(params)
         return { ok = false, error = "SetEntityToPost failed: " .. tostring(res_s) }
     end
 
-    -- Read-after-write verification: check if target now has an NPC on post_id
-    local verified = (res_s == true)
+    -- Read-after-write verification: verify the SPECIFIC entity_id is now on post_id
+    local want_entity = normalize_id(entity_id)
+    local verified = false
+    local actual_entity_on_post = nil
     local ok_n, npcs = call_global("GetNPCs", t64)
     if ok_n and type(npcs) == "table" then
         for _, nid in ipairs(npcs) do
             local ok_p, p = call_global("GetComponentData", nid, "postid")
             if ok_p and p == post_id then
-                verified = true
-                break
+                local ok_conv, n64 = call_global("ConvertIDTo64Bit", nid)
+                local found_id = normalize_id(ok_conv and n64 or nid)
+                actual_entity_on_post = found_id
+                if found_id == want_entity then
+                    verified = true
+                    break
+                end
             end
         end
     end
 
     return {
-        ok = res_s == true,
+        ok = (res_s == true) and verified,
         verified = verified,
         target_id = normalize_id(target_id),
-        entity_id = normalize_id(entity_id),
+        entity_id = want_entity,
+        actual_entity_on_post = actual_entity_on_post,
         post_id = post_id,
+    }
+end
+
+local function collect_contained(sector_luaid, global_name, c_num_name, c_get_name, limit)
+    local ids = {}
+    local ok_g, glist = call_global(global_name, sector_luaid)
+    if ok_g and type(glist) == "table" then
+        for i = 1, math.min(#glist, limit) do
+            local ok_conv, u64 = call_global("ConvertIDTo64Bit", glist[i])
+            ids[#ids + 1] = normalize_id(ok_conv and u64 or glist[i])
+        end
+        return ids
+    end
+    if ffi and C then
+        local ok_n, n = call_c(c_num_name, sector_luaid, false)
+        n = ok_n and as_number(n) or 0
+        if n > limit then n = limit end
+        if n > 0 then
+            local ok_a, buf = pcall(ffi.new, "UniverseID[?]", n)
+            if ok_a then
+                local ok_f, got = call_c(c_get_name, buf, n, sector_luaid, false)
+                got = ok_f and as_number(got) or 0
+                for i = 0, got - 1 do
+                    ids[#ids + 1] = normalize_id(buf[i])
+                end
+            end
+        end
+    end
+    return ids
+end
+
+local function tactical_entry(oid)
+    local luaid = to_64bit_id(oid)
+    local ok_d, name, idcode, owner, hullp, shieldp, isplayer = call_global(
+        "GetComponentData", luaid, "name", "idcode", "owner", "hullpercent", "shieldpercent", "isplayerowned"
+    )
+    local ok_cls, cls = call_c("GetComponentClass", luaid)
+    local rel = nil
+    if ok_d and type(owner) == "string" then
+        local ok_r, r = call_global("GetUIRelation", owner)
+        if ok_r then rel = as_number(r) end
+    end
+    return {
+        id = normalize_id(oid),
+        idcode = ok_d and idcode or nil,
+        name = ok_d and name or nil,
+        owner = ok_d and owner or nil,
+        class = ok_cls and cstr(cls) or nil,
+        hullpercent = ok_d and as_number(hullp) or nil,
+        shieldpercent = ok_d and as_number(shieldp) or nil,
+        isplayerowned = ok_d and (isplayer == true) or false,
+        relation = rel,
+    }
+end
+
+function M.sector_tactical_snapshot(params)
+    params = params or {}
+    local sector_id = params.sector_id or params.id
+    if not sector_id then return { ok = false, error = "sector_id is required" } end
+    local limit = tonumber(params.limit) or 100
+    if limit > 300 then limit = 300 end
+    local sec64 = to_64bit_id(sector_id)
+
+    local ship_ids = collect_contained(sec64, "GetContainedShips", "GetNumContainedShips", "GetContainedShips", limit)
+    local station_ids = collect_contained(sec64, "GetContainedStations", "GetNumContainedStations", "GetContainedStations", limit)
+
+    local ships = {}
+    for _, sid in ipairs(ship_ids) do
+        ships[#ships + 1] = tactical_entry(sid)
+    end
+    local stations = {}
+    for _, stid in ipairs(station_ids) do
+        stations[#stations + 1] = tactical_entry(stid)
+    end
+
+    return {
+        ok = true,
+        sector_id = normalize_id(sector_id),
+        ship_count = #ships,
+        station_count = #stations,
+        ships = ships,
+        stations = stations,
+    }
+end
+
+function M.order_capabilities(params)
+    params = params or {}
+    local ship_id = params.ship_id or params.id
+    if not ship_id then return { ok = false, error = "ship_id is required" } end
+    local limit = tonumber(params.limit) or 200
+    local st = get_state()
+    if not st or not st.catalog then
+        return { ok = false, error = "X4CorpState catalog unavailable" }
+    end
+    local sid = to_64bit_id(ship_id)
+    local cat = st.catalog(500)
+    local all_orders = (cat.orders and cat.orders.items) or {}
+    local selectable = {}
+    for _, item in ipairs(all_orders) do
+        if #selectable >= limit then break end
+        if type(item) == "table" and type(item.id) == "string" then
+            local ok_s, is_sel = call_c("IsOrderSelectableFor", item.id, sid)
+            if ok_s and is_sel == true then
+                selectable[#selectable + 1] = {
+                    id = item.id,
+                    name = item.name,
+                    category = item.category,
+                    infinite = item.infinite == true,
+                    requiredskill = item.requiredskill,
+                }
+            end
+        end
+    end
+    return {
+        ok = true,
+        ship_id = normalize_id(ship_id),
+        count = #selectable,
+        orders = selectable,
     }
 end
 
@@ -340,6 +489,10 @@ function M.handle(method, params)
         return M.get_logbook(params)
     elseif method == "get_sector_intel" then
         return M.get_sector_intel(params)
+    elseif method == "sector_tactical_snapshot" then
+        return M.sector_tactical_snapshot(params)
+    elseif method == "order_capabilities" then
+        return M.order_capabilities(params)
     elseif method == "get_diplomacy" then
         return M.get_diplomacy()
     elseif method == "corp_diagnostics" then

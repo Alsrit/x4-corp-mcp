@@ -60,9 +60,12 @@ async def _call(
     params: dict[str, Any] | None = None,
     timeout: float = 15.0,
     object_id: str | int | None = None,
+    operation_id: str | None = None,
 ) -> Any:
     try:
-        return await get_bridge().request(method, params, timeout=timeout, object_id=object_id)
+        return await get_bridge().request(
+            method, params, timeout=timeout, object_id=object_id, operation_id=operation_id
+        )
     except Exception as exc:  # noqa: BLE001 - surfaced to the MCP client
         raise _tool_error(exc) from exc
 
@@ -420,8 +423,12 @@ def build_server() -> MCPServer:
         station_id: str,
         amount: int,
         direction: str = "to_station",
+        operation_id: str | None = None,
     ) -> dict[str, Any]:
-        """Transfer credits between player account and a station (direction: to_station or to_player)."""
+        """Transfer credits between player account and a station (direction: to_station or to_player).
+
+        Pass ``operation_id`` for idempotency across retries.
+        """
         if not str(station_id).strip() or int(amount) <= 0:
             raise ValueError("station_id and positive amount are required")
         d = direction.lower().strip()
@@ -432,6 +439,7 @@ def build_server() -> MCPServer:
             {"station_id": str(station_id).strip(), "amount": int(amount), "direction": d},
             timeout=20.0,
             object_id=station_id,
+            operation_id=operation_id,
         )
 
     @mcp.tool()
@@ -847,6 +855,96 @@ def build_server() -> MCPServer:
             },
             timeout=15.0,
             object_id=target_id,
+        )
+
+    @mcp.tool()
+    async def x4_station_project(
+        sector_id: str | None = None,
+        station_id: str | None = None,
+        plan_id: str | None = None,
+        x: float = 0.0,
+        y: float = 0.0,
+        z: float = 0.0,
+        size_x: float = 4000.0,
+        size_y: float = 4000.0,
+        size_z: float = 4000.0,
+        operation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Validate a construction plan (missing blueprints), reserve/pay a plot and inspect build storage deficit."""
+        payload: dict[str, Any] = {
+            "x": float(x),
+            "y": float(y),
+            "z": float(z),
+            "size_x": float(size_x),
+            "size_y": float(size_y),
+            "size_z": float(size_z),
+        }
+        if sector_id:
+            payload["sector_id"] = str(sector_id).strip()
+        if station_id:
+            payload["station_id"] = str(station_id).strip()
+        if plan_id:
+            payload["plan_id"] = plan_id.strip()
+        return await _call(
+            "station_project",
+            payload,
+            timeout=25.0,
+            object_id=station_id or sector_id,
+            operation_id=operation_id,
+        )
+
+    @mcp.tool()
+    async def x4_shipyard_quote(
+        shipyard_id: str,
+        macro: str | None = None,
+    ) -> dict[str, Any]:
+        """List ship hull macros buildable at a shipyard/wharf and estimate build prices."""
+        payload: dict[str, Any] = {"shipyard_id": str(shipyard_id).strip()}
+        if macro:
+            payload["macro"] = macro.strip()
+        return await _call("shipyard_quote", payload, timeout=20.0, object_id=shipyard_id)
+
+    @mcp.tool()
+    async def x4_trade_execute(
+        ship_id: str,
+        offer_id: str,
+        amount: int,
+        operation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Validate (CanTradeWith) and queue a specific trade offer (AddTradeToShipQueue) on a ship."""
+        if not str(ship_id).strip() or not str(offer_id).strip() or int(amount) <= 0:
+            raise ValueError("ship_id, offer_id and positive amount are required")
+        return await _call(
+            "trade_execute",
+            {"ship_id": str(ship_id).strip(), "offer_id": str(offer_id).strip(), "amount": int(amount)},
+            timeout=20.0,
+            object_id=ship_id,
+            operation_id=operation_id,
+        )
+
+    @mcp.tool()
+    async def x4_sector_tactical_snapshot(
+        sector_id: str,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Tactical snapshot of detected ships and stations in a sector (ID, owner, class, relation, hull/shield)."""
+        return await _call(
+            "sector_tactical_snapshot",
+            {"sector_id": str(sector_id).strip(), "limit": max(1, min(int(limit), 300))},
+            timeout=20.0,
+        )
+
+    @mcp.tool()
+    async def x4_order_capabilities(
+        ship_id: str,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Return all vanilla and modded orders actually selectable for a specific ship (IsOrderSelectableFor)."""
+        return await _call(
+            "order_capabilities",
+            {"ship_id": str(ship_id).strip(), "limit": max(1, min(int(limit), 300))},
+            timeout=20.0,
+            object_id=ship_id,
         )
 
     # ------------------------------ Pack C: Combat, Research & CEO Batch Ops
