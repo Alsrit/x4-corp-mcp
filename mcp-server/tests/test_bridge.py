@@ -5,9 +5,41 @@ import json
 
 import pytest
 
-from x4_corp_mcp.bridge import BridgeNotConnected, BridgeRequestError, BridgeTimeout
+from x4_corp_mcp.bridge import BridgeError, BridgeNotConnected, BridgeRequestError, BridgeTimeout
 
 from tests.conftest import MockX4, wait_until
+
+
+async def test_concurrent_replay_and_invalid_payload(bridge, mock_x4):
+    await wait_until(lambda: bridge.connected)
+    for bad in (float("nan"), object(), "x" * bridge.max_line_bytes):
+        with pytest.raises(BridgeError):
+            await bridge.request("bad", {"param": bad})
+    assert bridge.status()["pending_requests"] == 0
+    calls = [asyncio.create_task(bridge.request("equip", operation_id="pay", object_id="42")) for _ in range(2)]
+    req = await mock_x4.recv()
+    assert req["method"] == "equip"
+    await mock_x4.respond(req, {"build_task_id": "987"})
+    results = await asyncio.gather(*calls)
+    assert sum(bool(r.get("idempotent_replay")) for r in results) == 1
+    assert all(r["build_task_id"] == "987" for r in results)
+    assert not bridge._object_locks and not bridge._operation_locks
+
+
+async def test_replacement_client_owns_new_requests(bridge, mock_x4):
+    await wait_until(lambda: bridge.connected)
+    old = asyncio.create_task(bridge.request("old"))
+    await mock_x4.recv()
+    replacement = await MockX4.connect(bridge.bound_port)
+    try:
+        with pytest.raises(BridgeNotConnected):
+            await old
+        task = asyncio.create_task(bridge.request("new"))
+        req = await replacement.recv()
+        await replacement.respond(req, {"ok": True})
+        assert await task == {"ok": True}
+    finally:
+        await replacement.close()
 
 
 async def test_ping_status_heartbeat_and_events(bridge, mock_x4):

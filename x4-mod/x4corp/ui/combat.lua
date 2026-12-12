@@ -228,11 +228,12 @@ function M.ship_deploy_object(params)
         params = {
             destination = {
                 sector = sector_id,
-                x = tonumber(params.x) or 0,
-                y = tonumber(params.y) or 0,
-                z = tonumber(params.z) or 0,
+                x = params.x,
+                y = params.y,
+                z = params.z,
             },
             objectstodeploy = { macro },
+            amountstodeploy = { params.amount or 1 },
         },
         is_default = false,
         enable = true,

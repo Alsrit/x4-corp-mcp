@@ -12,13 +12,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import os
 import time
 from collections.abc import AsyncIterator
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import StrictInt
 
 from . import compact
 from . import mods as mods_parser
@@ -71,10 +74,30 @@ def get_bridge() -> X4BridgeServer:
     return _bridge
 
 
-def _tool_error(exc: Exception) -> RuntimeError:
+def _tool_error(exc: Exception) -> ToolError | RuntimeError:
+    if isinstance(exc, BridgeRequestError) and isinstance(exc.result, dict):
+        fields = ("build_task_id", "payment", "estimated_price", "budget", "requested", "free", "capacity", "order_idx")
+        details = {key: exc.result[key] for key in fields if key in exc.result}
+        if details:
+            hint = "; check existing task before retrying" if "build_task_id" in details else ""
+            return ToolError(f"{exc}: {compact.compact_json(details)}{hint}")
     if isinstance(exc, (BridgeNotConnected, BridgeTimeout, BridgeRequestError, BridgeError)):
-        return RuntimeError(str(exc))
+        return ToolError(str(exc))
     return RuntimeError(f"{type(exc).__name__}: {exc}")
+
+
+def _component_id(value: str, name: str) -> str:
+    text = value.strip()
+    raw = text.removeprefix("ID:").strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1].strip()
+    try:
+        number = int(raw, 16 if raw.lower().startswith("0x") else 10)
+    except ValueError:
+        number = 0
+    if not 0 < number < 2**64 or not raw.isascii() or not raw.isalnum():
+        raise ToolError(f"{name} must be a non-zero 64-bit component ID")
+    return str(number)
 
 
 async def _call(
@@ -269,7 +292,7 @@ def build_server(profile: str | None = None) -> MCPServer:
 
     @mcp.tool()
     async def x4_list_fleets(limit: int = 25, detail: str = "compact") -> dict[str, Any]:
-        """List player ships (detail: compact or full)."""
+        """List ships with orders, pilot, stored drones, default failure and commander station budget/range."""
         limit = max(1, min(int(limit), 1000))
         result = await _call("list_fleets", {"limit": limit}, timeout=30.0)
         if isinstance(result, dict) and result.get("ok") is False:
@@ -278,7 +301,7 @@ def build_server(profile: str | None = None) -> MCPServer:
 
     @mcp.tool()
     async def x4_list_stations(limit: int = 25, detail: str = "compact") -> dict[str, Any]:
-        """List player stations (detail: compact or full)."""
+        """List stations with manager stars, jump ceiling, balance, recommended budget and drones."""
         limit = max(1, min(int(limit), 1000))
         result = await _call("list_stations", {"limit": limit}, timeout=30.0)
         if isinstance(result, dict) and result.get("ok") is False:
@@ -368,10 +391,9 @@ def build_server(profile: str | None = None) -> MCPServer:
 
     @mcp.tool()
     async def x4_ship_get_orders(ship_id: str, detail: str = "compact") -> dict[str, Any]:
-        """Inspect a ship's default behavior and queued orders (detail: compact or full)."""
-        if not str(ship_id).strip():
-            raise ValueError("ship_id must be non-empty")
-        res = await _call("get_orders", {"ship_id": str(ship_id).strip()}, object_id=ship_id)
+        """Inspect orders, failures, drones and deployables (items by macro, ware mapping, queued reservations, free slots)."""
+        ship_id = _component_id(ship_id, "ship_id")
+        res = await _call("get_orders", {"ship_id": ship_id}, object_id=ship_id)
         return compact.compact_orders(res, detail=detail)
 
     @mcp.tool()
@@ -386,10 +408,15 @@ def build_server(profile: str | None = None) -> MCPServer:
 
         ``params`` maps order parameter names (from ``x4_ship_get_orders`` / ``GetOrderParams``)
         or 1-based indices to values. Component/sector IDs and ``{sector, x, y, z}`` positions
-        are converted automatically.
+        are converted automatically. MoveWait (alias MoveTo) takes destination={sector,x,y,z}
+        in metres OR gate=<entry ID> for unknown routes. Explore takes destination or
+        targetspace=<sector/gate ID>, radius 0..350000 m. DeployObjectAtPosition:
+        destination, objectstodeploy=[macro], amountstodeploy=[1]. Use enabled queued
+        orders for gate, targetspace and deployment.
         """
         if not str(ship_id).strip() or not str(order_id).strip():
-            raise ValueError("ship_id and order_id must be non-empty")
+            raise ToolError("ship_id and order_id must be non-empty")
+        ship_id = _component_id(ship_id, "ship_id")
         payload: dict[str, Any] = {
             "ship_id": str(ship_id).strip(),
             "order_id": str(order_id).strip(),
@@ -407,10 +434,13 @@ def build_server(profile: str | None = None) -> MCPServer:
         order_idx: int | None = None,
         loop: bool | None = None,
     ) -> dict[str, Any]:
-        """Manage a ship's order queue: action is remove, remove_all, set_loop or enable."""
+        """Remove/enable by 1-based order_idx, remove_all, or set_loop (loop=false resets; default start 0)."""
         act = action.lower().strip()
         if act not in {"remove", "remove_all", "set_loop", "enable"}:
-            raise ValueError("action must be remove, remove_all, set_loop or enable")
+            raise ToolError("action must be remove, remove_all, set_loop or enable")
+        ship_id = _component_id(ship_id, "ship_id")
+        if act in {"remove", "enable"} and (order_idx is None or order_idx < 1):
+            raise ToolError("a positive order_idx is required for remove/enable")
         payload: dict[str, Any] = {"ship_id": str(ship_id).strip(), "action": act}
         if order_idx is not None:
             payload["order_idx"] = int(order_idx)
@@ -463,7 +493,7 @@ def build_server(profile: str | None = None) -> MCPServer:
 
     @mcp.tool()
     async def x4_get_station_economy(station_id: str, detail: str = "compact") -> dict[str, Any]:
-        """Inspect station account, budgets and ware policies (detail: compact or full)."""
+        """Inspect account, recommended budget, manager range, drones and ware policies (compact/full)."""
         if not str(station_id).strip():
             raise ValueError("station_id must be non-empty")
         res = await _call(
@@ -716,8 +746,8 @@ def build_server(profile: str | None = None) -> MCPServer:
 
     @mcp.tool()
     async def x4_get_sector_intel(sector_id: str) -> dict[str, Any]:
-        """Inspect a sector's owner, sunlight, population and discovered mineral/gas resource yields."""
-        return await _call("get_sector_intel", {"sector_id": str(sector_id).strip()}, timeout=15.0)
+        """Inspect gates, known destinations, player deployables, owner, sunlight, population and discovered resources."""
+        return await _call("get_sector_intel", {"sector_id": _component_id(sector_id, "sector_id")}, timeout=15.0)
 
     @mcp.tool()
     async def x4_get_diplomacy() -> dict[str, Any]:
@@ -726,7 +756,7 @@ def build_server(profile: str | None = None) -> MCPServer:
 
     @mcp.tool()
     async def x4_corp_diagnostics() -> dict[str, Any]:
-        """CEO audit: find idle ships, damaged ships, stations with zero funds and stations without a manager."""
+        """Find idle ships, failed default orders (including subordinates), damage, unfunded or unmanaged stations."""
         return await _call("corp_diagnostics", {}, timeout=30.0)
 
     # ------------------------------------------ Pack B: Shipyards & Building
@@ -830,19 +860,38 @@ def build_server(profile: str | None = None) -> MCPServer:
         ship_id: str,
         shipyard_id: str,
         action: str = "repair",
-        deployables: dict[str, int] | None = None,
+        deployables: dict[str, StrictInt] | None = None,
+        budget: StrictInt | None = None,
     ) -> dict[str, Any]:
-        """Repair, resupply or equip deployables (satellites/probes) at a shipyard/wharf/equipment dock (action: repair, resupply, equip)."""
+        """Queue repair/resupply or equip additional deployables {macro: positive count}.
+
+        Equip only: budget caps total price in credits (0 permits free upgrades only).
+        Success confirms queueing, not completion. Check build_task_id before retrying.
+        """
         act = action.lower().strip()
         if act not in {"repair", "resupply", "equip"}:
-            raise ValueError("action must be repair, resupply or equip")
+            raise ToolError("action must be repair, resupply or equip")
+        ship_id = _component_id(ship_id, "ship_id")
+        shipyard_id = _component_id(shipyard_id, "shipyard_id")
+        if act == "equip" and not deployables:
+            raise ToolError("equip requires deployables={macro: positive count}")
+        if budget is not None and (act != "equip" or not 0 <= budget < 2**53):
+            raise ToolError("budget must be a non-negative exact integer for equip only")
         payload: dict[str, Any] = {
             "ship_id": str(ship_id).strip(),
             "shipyard_id": str(shipyard_id).strip(),
             "action": act,
         }
+        if budget is not None:
+            payload["budget"] = budget
         if deployables:
-            payload["deployables"] = {str(k).strip(): int(v) for k, v in deployables.items()}
+            cleaned = {}
+            for key, count in deployables.items():
+                macro = key.strip()
+                if not macro or macro in cleaned or not 1 <= count < 2**32:
+                    raise ToolError("deployables require unique non-empty macros and positive uint32 counts")
+                cleaned[macro] = count
+            payload["deployables"] = cleaned
         return await _call(
             "ship_repair_resupply",
             payload,
@@ -1156,13 +1205,24 @@ def build_server(profile: str | None = None) -> MCPServer:
         x: float = 0.0,
         y: float = 0.0,
         z: float = 0.0,
+        amount: StrictInt = 1,
     ) -> dict[str, Any]:
-        """Order a ship to deploy a satellite, resource probe, laser tower or mine at sector coordinates."""
+        """Deploy satellites, probes, navigation beacons, laser towers or mines at sector coordinates (m).
+
+        Use an onboard macro or ware from x4_ship_get_orders.deployables.
+        """
+        ship_id = _component_id(ship_id, "ship_id")
+        sector_id = _component_id(sector_id, "sector_id")
+        if not macro.strip() or not 1 <= amount < 2**32:
+            raise ToolError("a non-empty macro/ware and positive uint32 amount are required")
+        if not all(math.isfinite(v) and abs(v) <= 3.4e38 for v in (x, y, z)):
+            raise ToolError("coordinates must be finite float32 values in metres")
         return await _call(
             "ship_deploy_object",
             {
                 "ship_id": str(ship_id).strip(),
                 "macro": macro.strip(),
+                "amount": amount,
                 "sector_id": str(sector_id).strip(),
                 "x": float(x),
                 "y": float(y),

@@ -113,6 +113,28 @@ uv run x4-corp-mcp
 | `x4_mods_inspect` | `extensions/*/content.xml` graph + `debuglog.txt` tail |
 | `x4_eval` | Development escape hatch: isolated Lua snippet |
 
+## Scouting and troubleshooting (X4 9.00)
+
+- `x4_get_sector_intel` returns `gates` and player `deployed` objects. Check
+  `gates_available` / `deployed_available` before interpreting an empty result.
+  For a connected gate into an unknown sector, use `x4_ship_give_order` with
+  `order_id="MoveWait"` and `params={"gate":"<entry ID>"}`.
+- `Explore` accepts `{"targetspace":"<sector or gate ID>"}` or
+  `{"destination":{"sector":"<ID>","x":0,"y":0,"z":0},"radius":100000}`.
+  Positions and radii are in metres. Position-based `MoveTo` maps to `MoveWait`
+  when no selectable `MoveTo` exists.
+- `x4_ship_get_orders` shows onboard deployables, ware-to-macro mapping and
+  queued reservations. `x4_ship_deploy_object` takes `ship_id`, `sector_id`,
+  `macro` (or onboard ware), `x,y,z` and optional `amount` (default 1).
+  `x4_ship_repair_resupply` with `action="equip"` adds counts by macro;
+  `budget` caps the total in credits. If an error includes `build_task_id`,
+  inspect that task before retrying.
+- `x4_corp_diagnostics.failed_ships` includes subordinates with a reported
+  default-order failure. `operations` in fleet and order results shows stored
+  drones, recent failures and the skill ceiling for trade/mining. Actual
+  range can be lower due to order settings or restrictions. A past failure
+  alone does not establish that a ship is currently idle.
+
 ## Protocol (NDJSON)
 
 Lua → Python:

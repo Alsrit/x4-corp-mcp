@@ -137,7 +137,7 @@ function M.get_station_economy(params)
     local ok_name, name, sector = call_global("GetComponentData", stid, "name", "sector")
     local ok_acc, money, minbudget, maxbudget = call_global("GetAccountData", stid, "money", "minbudget", "maxbudget")
     local ok_w, tradewares, products, resources, cargo = call_global(
-        "GetComponentData", stid, "tradewares", "products", "resources", "cargo"
+        "GetComponentData", stid, "tradewares", "products", "allresources", "cargo"
     )
 
     local ware_set = {}
@@ -189,6 +189,7 @@ function M.get_station_economy(params)
     return {
         ok = true,
         station_id = norm_id,
+        operations = get_state().station_operations(stid),
         name = ok_name and name or nil,
         sector = ok_name and sector or nil,
         account = {
@@ -239,7 +240,7 @@ function M.station_set_ware_policy(params)
         end
         apply("remove_trade_ware", call_c, "RemoveTradeWare", stid, ware)
     elseif params.add_trade_ware == true or params.buyable == true or params.sellable == true then
-        local ok_tw, tw, pr, rs = call_global("GetComponentData", stid, "tradewares", "products", "resources")
+        local ok_tw, tw, pr, rs = call_global("GetComponentData", stid, "tradewares", "products", "allresources")
         local present = false
         local function has_ware(tbl)
             if type(tbl) ~= "table" then return false end

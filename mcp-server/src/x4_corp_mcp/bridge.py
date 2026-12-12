@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
 
 class BridgeError(RuntimeError):
@@ -95,13 +96,14 @@ class X4BridgeServer:
         self._server: asyncio.AbstractServer | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._reader: asyncio.StreamReader | None = None
-        self._write_queue: asyncio.Queue[dict[str, Any] | None] | None = None
+        self._write_queue: asyncio.Queue[tuple[int, bytes] | None] | None = None
         self._client_task: asyncio.Task[Any] | None = None
         self._writer_task: asyncio.Task[Any] | None = None
 
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._ids = itertools.count(1)
-        self._object_locks: dict[str, asyncio.Lock] = {}
+        self._object_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._operation_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._op_cache: dict[str, dict[str, Any]] = {}
 
         self._events: deque[EventRecord] = deque(maxlen=event_buffer)
@@ -183,19 +185,15 @@ class X4BridgeServer:
         self._last_hb = 0.0
         self._last_error = None
 
-        if old_writer is not None and old_writer is not writer:
-            old_writer.close()
-            with contextlib.suppress(Exception):
-                await old_writer.wait_closed()
+        # Swap queues and fail only the old session's requests before yielding.
         if old_queue is not None:
             with contextlib.suppress(asyncio.QueueFull):
                 old_queue.put_nowait(None)
         if old_writer is not None and old_writer is not writer:
             self._fail_pending(BridgeNotConnected("client reconnected"))
+            old_writer.close()
 
         peer = writer.get_extra_info("peername")
-        await self._audit({"event": "client_connected", "peer": str(peer)})
-
         assert self._write_queue is not None
         my_writer_task = asyncio.create_task(
             self._writer_loop(self._write_queue, writer),
@@ -204,9 +202,10 @@ class X4BridgeServer:
         self._writer_task = my_writer_task
 
         try:
-            while True:
+            await self._audit({"event": "client_connected", "peer": str(peer)})
+            while self._writer is writer:
                 line = await reader.readline()
-                if not line:
+                if not line or self._writer is not writer:
                     break
                 if len(line) > self.max_line_bytes:
                     self._last_error = "line exceeds max size"
@@ -235,29 +234,33 @@ class X4BridgeServer:
             my_writer_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await my_writer_task
-            if self._writer is writer:
+            if self._writer_task is my_writer_task:
                 self._writer_task = None
+            if self._client_task is asyncio.current_task():
+                self._client_task = None
             await self._audit({"event": "client_disconnected", "error": self._last_error})
 
     async def _writer_loop(
-        self, queue: asyncio.Queue[dict[str, Any] | None], writer: asyncio.StreamWriter
+        self, queue: asyncio.Queue[tuple[int, bytes] | None], writer: asyncio.StreamWriter
     ) -> None:
         try:
             while True:
                 item = await queue.get()
                 if item is None:
                     return
-                text = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
-                writer.write(text.encode("utf-8") + b"\n")
+                req_id, line = item
+                if req_id not in self._pending or self._pending[req_id].done():
+                    continue
+                writer.write(line)
                 await writer.drain()
-        except (asyncio.CancelledError, ConnectionError, OSError):
-            return
+        except OSError:
+            writer.close()
 
     async def _dispatch(self, msg: dict[str, Any]) -> None:
         kind = msg.get("type")
         if kind == "res":
             req_id = msg.get("id")
-            if isinstance(req_id, int):
+            if type(req_id) is int:
                 future = self._pending.pop(req_id, None)
                 if future is not None and not future.done():
                     future.set_result(msg)
@@ -313,25 +316,23 @@ class X4BridgeServer:
         ``operation_id`` returns the cached outcome instead of duplicating
         financial transfers, ship orders or plot reservations.
         """
-        if operation_id:
-            cached = self._op_cache.get(operation_id)
-            if cached is not None:
-                return {**cached, "idempotent_replay": True}
-
         async def _run() -> Any:
+            if operation_id and operation_id in self._op_cache:
+                return {**self._op_cache[operation_id], "idempotent_replay": True}
             res = await self._request_unlocked(method, params, timeout)
             if operation_id and isinstance(res, dict):
-                if len(self._op_cache) > 500:
+                if len(self._op_cache) >= 500:
                     oldest = next(iter(self._op_cache))
                     self._op_cache.pop(oldest, None)
                 self._op_cache[operation_id] = dict(res)
             return res
 
-        if object_id is not None:
-            lock = self._object_locks.setdefault(str(object_id), asyncio.Lock())
-            async with lock:
-                return await _run()
-        return await _run()
+        async with contextlib.AsyncExitStack() as locks:
+            if operation_id:
+                await locks.enter_async_context(self._operation_locks.setdefault(operation_id, asyncio.Lock()))
+            if object_id is not None:
+                await locks.enter_async_context(self._object_locks.setdefault(str(object_id).strip(), asyncio.Lock()))
+            return await _run()
 
     async def _request_unlocked(
         self,
@@ -345,12 +346,18 @@ class X4BridgeServer:
             raise BridgeNotConnected("X4 is not connected")
 
         req_id = next(self._ids)
+        payload = {"type": "req", "id": req_id, "method": method, "params": params or {}}
+        try:
+            line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode() + b"\n"
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise BridgeError(f"{method}: invalid JSON payload: {exc}") from exc
+        if len(line) > self.max_line_bytes:
+            raise BridgeError(f"{method}: request exceeds {self.max_line_bytes} bytes")
         future: asyncio.Future[dict[str, Any]] = (
             asyncio.get_running_loop().create_future()
         )
         self._pending[req_id] = future
-        payload = {"type": "req", "id": req_id, "method": method, "params": params or {}}
-        await queue.put(payload)
+        queue.put_nowait((req_id, line))
 
         started = time.monotonic()
         try:

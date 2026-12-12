@@ -729,21 +729,28 @@ function M.buy_ship(params)
     }
 end
 
-local deployable_types = {
-    lasertower = "LaserTowers",
-    mine = "Mines",
-    navbeacon = "NavBeacons",
-    resourceprobe = "ResourceProbes",
-    satellite = "Satellites",
-}
-
-local function equip_deployables(ship, shipyard, requested, budget)
+local function equip_deployables(ship, shipyard, requested, info)
     local Helper = rawget(_G, "Helper")
     if not Helper or not Helper.callLoadoutFunction or not ffi or not C then
         error("Helper.callLoadoutFunction or ffi.C unavailable", 0)
     end
     if not C.CanContainerSupplyShip(shipyard, ship) and not C.CanContainerEquipShip(shipyard, ship) then
         error("shipyard cannot supply or equip this ship", 0)
+    end
+    -- Pending upgrades are not yet reflected in onboard ammo. A second
+    -- absolute loadout would overwrite the first and charge for it again.
+    for _, in_progress in ipairs({ true, false }) do
+        local count = C.GetNumBuildTasks(shipyard, 0, in_progress, true)
+        if count > 0 then
+            local tasks = ffi.new("BuildTaskInfo[?]", count)
+            local got = C.GetBuildTasks(tasks, count, shipyard, 0, in_progress, true)
+            for i = 0, got - 1 do
+                if tasks[i].component == ship then
+                    info.build_task_id = normalize_id(tasks[i].id)
+                    error("ship already has a build task at this yard", 0)
+                end
+            end
+        end
     end
 
     local offers = {}
@@ -754,13 +761,17 @@ local function equip_deployables(ship, shipyard, requested, budget)
         for i = 0, count - 1 do
             local entry = equipment[i]
             local kind = cstr(entry.type)
-            if deployable_types[kind] then
+            if get_state().deployable_types[kind] then
                 offers[cstr(entry.macro)] = cstr(entry.ware)
             end
         end
     end
 
     local owned = GetComponentData(shipyard, "isplayerowned")
+    if owned == nil then error("cannot determine shipyard ownership", 0) end
+    local storage = get_state().deployable_storage(ship)
+    info.capacity, info.used, info.free = storage.capacity, storage.used, storage.free
+    local deployables = storage.items
     local price, quantity = 0, 0
     for _, entry in ipairs(requested) do
         local ware = offers[entry.macro]
@@ -768,30 +779,23 @@ local function equip_deployables(ship, shipyard, requested, budget)
             error("shipyard does not offer deployable " .. entry.macro, 0)
         end
         quantity = quantity + entry.count
+        entry.ware, entry.unit_price = ware, 0
         -- menu_ship_configuration.insertWare: normal consumables cost the
         -- station's build-ware price for each new unit; volatile wares are free.
         if not owned and not GetWareData(ware, "volatile") then
-            price = price + entry.count * tonumber(C.GetBuildWarePrice(shipyard, ware))
+            local unit = tonumber(C.GetBuildWarePrice(shipyard, ware))
+            if not unit or unit < 0 then error("invalid price for " .. ware, 0) end
+            entry.unit_price = unit
+            price = price + entry.count * unit
+            if price > 9007199254740991 then error("price exceeds exact integer range", 0) end
         end
     end
-    if quantity > C.GetFreeDeployableStorageAfterTradeOrders(ship) then
+    info.estimated_price, info.requested = price, quantity
+    if quantity > storage.free then
         error("not enough deployable storage on ship", 0)
     end
-    if budget and price > budget then error("deployables exceed budget", 0) end
+    if info.budget and price > info.budget then error("deployables exceed budget", 0) end
     if price > 0 and GetPlayerMoney() < price then error("insufficient funds for deployables", 0) end
-
-    local deployables = {}
-    for _, suffix in pairs(deployable_types) do
-        local count = C["GetNumAll" .. suffix](ship)
-        if count > 0 then
-            local items = ffi.new("AmmoData[?]", count)
-            count = C["GetAll" .. suffix](items, count, ship)
-            for i = 0, count - 1 do
-                local item = items[i]
-                deployables[cstr(item.macro)] = tonumber(item.amount)
-            end
-        end
-    end
     for _, entry in ipairs(requested) do
         deployables[entry.macro] = (deployables[entry.macro] or 0) + entry.count
     end
@@ -807,18 +811,24 @@ local function equip_deployables(ship, shipyard, requested, budget)
         return C.AddBuildTask6(shipyard, ship, "", loadout, price, crewtransfer, false, "", nil)
     end, nil, "UILoadout2")
     local tid = normalize_id(btid)
-    if not tid or tid == "0" then error("AddBuildTask6 rejected the upgrade", 0) end
+    if not btid or not tid or tid == "0" then error("AddBuildTask6 rejected the upgrade", 0) end
+    info.build_task_id, info.payment = tid, "not_required"
 
     -- Complete both steps before returning to the game tick. A rejected task
     -- never debits the player, and the transferred amount prevents a second debit.
     if price > 0 then
         local ok_pay, paid = pcall(transfer, price, shipyard)
         if not ok_pay or paid == false then
-            return tid, price, "upgrade queued but payment failed: " .. tostring(paid)
+            info.payment = "unconfirmed"
+            error("upgrade queued but payment failed: " .. tostring(paid), 0)
         end
-        set_transferred(btid, price)
+        local ok_record, record_error = pcall(set_transferred, btid, price)
+        if not ok_record or record_error == false then
+            info.payment = "paid_unrecorded"
+            error("upgrade paid but transferred amount could not be recorded: " .. tostring(record_error), 0)
+        end
+        info.payment = "recorded"
     end
-    return tid, price
 end
 
 function M.ship_repair_resupply(params)
@@ -826,10 +836,14 @@ function M.ship_repair_resupply(params)
     local ship_id = params.ship_id
     local shipyard_id = params.shipyard_id
     local action = tostring(params.action or "repair"):lower()
-    if not ship_id or not shipyard_id then
+    if not ship_id or not shipyard_id or normalize_id(ship_id) == "0" or normalize_id(shipyard_id) == "0" then
         return { ok = false, error = "ship_id and shipyard_id are required" }
     end
     if action == "equip" then
+        local budget = tonumber(params.budget)
+        if params.budget ~= nil and (not budget or budget < 0 or budget > 9007199254740991 or budget % 1 ~= 0) then
+            return { ok = false, error = "budget must be a non-negative integer" }
+        end
         local deployables = params.deployables
         if type(deployables) ~= "table" then
             return { ok = false, error = "deployables map {macro: count} is required for action=equip" }
@@ -837,27 +851,24 @@ function M.ship_repair_resupply(params)
         local ammo = {}
         for macro_name, cnt in pairs(deployables) do
             local n = tonumber(cnt)
-            if type(macro_name) == "string" and macro_name ~= "" and n and n >= 1 and n < math.huge then
-                ammo[#ammo + 1] = { macro = macro_name, count = math.floor(n) }
+            if type(macro_name) ~= "string" or not macro_name:match("^%S+$") or not n or n < 1 or n > 4294967295 or n % 1 ~= 0 then
+                return { ok = false, error = "invalid deployable macro or count: " .. tostring(macro_name) }
             end
+            ammo[#ammo + 1] = { macro = macro_name, count = n }
         end
         if #ammo == 0 then
             return { ok = false, error = "deployables must contain at least one positive count" }
         end
-        local ok_bt, tid, price, err = pcall(
-            equip_deployables, to_64bit_id(ship_id), to_64bit_id(shipyard_id), ammo, tonumber(params.budget)
-        )
-        local verified = ok_bt and err == nil
-        return {
-            ok = verified,
-            verified = verified,
-            build_task_id = ok_bt and tid or nil,
+        local info = {
+            action = action, budget = budget, payment = "not_started",
             ship_id = normalize_id(ship_id),
             shipyard_id = normalize_id(shipyard_id),
             deployables = ammo,
-            estimated_price = price,
-            error = not ok_bt and tostring(tid) or err,
         }
+        local ok, err = pcall(equip_deployables, to_64bit_id(ship_id), to_64bit_id(shipyard_id), ammo, info)
+        info.ok, info.verified = ok, ok
+        if not ok then info.error = tostring(err) end
+        return info
     end
     if action ~= "resupply" and action ~= "repair" then
         return { ok = false, error = "action must be repair, resupply or equip" }
@@ -867,13 +878,15 @@ function M.ship_repair_resupply(params)
         return { ok = false, error = "X4CorpOrders unavailable" }
     end
     local resupply = action == "resupply"
-    return orders.give_order({
+    local result = orders.give_order({
         ship_id = ship_id,
         order_id = resupply and "Resupply" or "Repair",
         params = resupply and { param_station = shipyard_id } or { destination = shipyard_id, hullpercent = 100 },
         is_default = false,
         enable = true,
     })
+    result.action, result.shipyard_id = action, normalize_id(shipyard_id)
+    return result
 end
 
 function M.handle(method, params)

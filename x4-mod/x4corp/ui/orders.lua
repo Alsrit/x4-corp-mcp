@@ -279,9 +279,46 @@ function M.get_orders(params)
         end
     end
 
+    local loop, loop_start
+    if ffi then
+        local allocated, flag = pcall(ffi.new, "bool[1]", 0)
+        if allocated then
+            local ok, first = call_c("GetOrderQueueFirstLoopIdx", luaid, flag)
+            if ok then
+                loop = flag[0]
+                if loop then loop_start = as_number(first) end
+            end
+        end
+    end
+    local st = get_state()
+    local ok_storage, storage = pcall(st.deployable_storage, luaid)
+    if ok_storage then
+        storage.reserved = {}
+        for _, order in ipairs(orders) do
+            if order.orderdef == "DeployObjectAtPosition" then
+                local macros = order.params[2] and order.params[2].value
+                local amounts = order.params[3] and order.params[3].value
+                for i, macro in ipairs(type(macros) == "table" and macros or {}) do
+                    local n = type(amounts) == "table" and as_number(amounts[i]) or 1
+                    storage.reserved[macro] = (storage.reserved[macro] or 0) + n
+                end
+            end
+        end
+    end
+    local parent, station = call_global("GetCommander", luaid)
+    local station_ops
+    if parent and station and normalize_id(station) ~= "0" then
+        local commander = to_64bit_id(normalize_id(station))
+        local checked, is_station = call_c("IsComponentClass", commander, "station")
+        if checked and is_station then station_ops = st.station_operations(commander) end
+    end
     return {
         ok = true,
         ship_id = norm_id,
+        loop = loop, loop_start = loop_start,
+        deployables = ok_storage and storage or nil,
+        storage_error = not ok_storage and tostring(storage) or nil,
+        operations = st.ship_operations(luaid, station_ops),
         default_order = default_order,
         orders = orders,
         count = #orders,
@@ -335,8 +372,23 @@ local function apply_order_params(luaid, target_idx, param_map)
     return applied, errors
 end
 
-local function move_through_gate(ship, gate_id)
+local function valid_id(id)
+    if type(id) ~= "string" and type(id) ~= "number" then return false end
+    local s = normalize_id(id)
+    return s:match("^[1-9]%d*$") and (#s < 20 or (#s == 20 and s <= "18446744073709551615"))
+end
+
+local function move_through_gate(gate_id)
+    if not valid_id(gate_id) then return nil, "invalid gate ID" end
+    local component = to_64bit_id(gate_id)
+    local ok_gate, is_gate = call_c("IsComponentClass", component, "gate")
+    local ok_highway, is_highway_entry = call_c("IsComponentClass", component, "highwayentrygate")
+    if not (ok_gate and is_gate) and not (ok_highway and is_highway_entry) then
+        return nil, "not a gate or highway entry: " .. tostring(gate_id)
+    end
     local gate = to_param_lua_id(gate_id)
+    local active_ok, active = call_global("GetComponentData", gate, "isactive")
+    if ok_gate and is_gate and active_ok and active == false then return nil, "gate is inactive" end
     local ok_exit, exit = call_global("GetComponentData", gate, "destination")
     if not ok_exit or not exit or normalize_id(exit) == "0" then
         return nil, "gate has no connected exit: " .. tostring(gate_id)
@@ -350,28 +402,141 @@ local function move_through_gate(ship, gate_id)
         return nil, "could not resolve the gate's exit ID"
     end
     local ok_pos, pos = call_c("GetObjectPositionInSector", exit_id)
-    if not ok_pos then return nil, tostring(pos) end
+    if not ok_pos or not pos then return nil, "missing gate exit position" end
 
     -- menu_map's gate order uses the internal gate parameter. X4 9.00 can
     -- reject that order without the required destination. Keep gate alongside
     -- the exit position: order.move.wait uses it to allow unknown routes.
-    local ok, index = call_global("CreateOrder", ship, "MoveWait", {
+    return {
         gate = gate,
         destination = { to_param_lua_id(sector), { pos.x, pos.y, pos.z } },
         playerprecise = true,
-    }, false, false, false)
-    if not ok then return nil, tostring(index) end
-    index = as_number(index)
-    if not index or index <= 0 then return nil, "CreateOrder rejected the gate order" end
-    return index
+    }
+end
+
+local deploy = "DeployObjectAtPosition"
+local navigation = {
+    MoveWait = { "destination", "timeout", "withdraw", "precise", "playerprecise", "waitforatgate",
+        "recallsubordinates", "noattackresponse", "lookat", "fidget", "noboost", "gate", "safehalt", "debugchance" },
+    Explore = { "targetspace", "destination", "radius", "timeout", "deploysatellites", "debugchance" },
+    [deploy] = { "destination", "objectstodeploy", "amountstodeploy", "debugchance" },
+}
+
+local function number(value, low, high, name)
+    local n = tonumber(value)
+    if not n or not (n >= low and n <= high) then
+        error(name .. " must be a finite number in " .. low .. ".." .. high, 0)
+    end
+    return n
+end
+
+local function is_class(id, class)
+    if not valid_id(id) then return false end
+    local ok, matches = call_c("IsComponentClass", to_64bit_id(id), class)
+    return ok and matches
+end
+
+local function position(raw)
+    if type(raw) ~= "table" then error("expected destination={sector,x,y,z}", 0) end
+    local sector = raw.sector or raw.sector_id or raw[1]
+    local xyz = raw
+    if raw[1] ~= nil then xyz = raw[2] end
+    if not sector or type(xyz) ~= "table" or not is_class(sector, "sector") then
+        error("destination requires a valid sector ID and coordinates", 0)
+    end
+    for key in pairs(xyz) do
+        if key ~= "x" and key ~= "y" and key ~= "z" and key ~= "sector" and key ~= "sector_id"
+                and key ~= 1 and key ~= 2 and key ~= 3 then
+            error("unexpected destination field: " .. tostring(key), 0)
+        end
+    end
+    local result = { sector = sector }
+    for i, axis in ipairs({ "x", "y", "z" }) do
+        local value = xyz[axis]
+        if value == nil then value = xyz[i] end
+        result[axis] = value == nil and 0 or number(value, -3.4e38, 3.4e38, axis)
+    end
+    return result
+end
+
+local function prepare_navigation(ship, id, raw, enabled, default)
+    local p = {}
+    for k, v in pairs(raw) do
+        local key = navigation[id][tonumber(k)] or tostring(k):lower()
+        if p[key] ~= nil then error("duplicate parameter: " .. key, 0) end
+        p[key] = v
+    end
+    if p.timeout ~= nil then p.timeout = number(p.timeout, 0, id == "Explore" and 86400 or 36000, "timeout") end
+    if p.radius ~= nil then p.radius = number(p.radius, 0, 350000, "radius") end
+    if p.destination ~= nil then p.destination = position(p.destination) end
+    if enabled and not default then
+        local ok, pilot = call_global("GetComponentData", ship, "assignedpilot")
+        if ok and (not pilot or normalize_id(pilot) == "0") then error("ship has no assigned pilot", 0) end
+    end
+    local native = id == deploy or (id == "Explore" and p.targetspace ~= nil) or (id == "MoveWait" and p.gate ~= nil)
+    if not native then
+        if enabled and not p.destination and not (id == "MoveWait" and p.withdraw == true) then
+            error(id .. " requires destination, gate (MoveWait) or targetspace (Explore)", 0)
+        end
+        return p, false
+    end
+    if default or not enabled then error("this order requires enable=true and is_default=false", 0) end
+    local allowed = {}
+    for _, key in ipairs(navigation[id]) do allowed[key] = true end
+    for key in pairs(p) do
+        if not allowed[key] then error("unknown order parameter: " .. key, 0) end
+    end
+    if p.destination then p.destination = convert_param_value(p.destination, "position") end
+    if id == "MoveWait" then
+        if p.destination then error("use either gate or destination", 0) end
+        local gate, err = move_through_gate(p.gate)
+        if not gate then error(err, 0) end
+        p.gate, p.destination, p.playerprecise = gate.gate, gate.destination, p.playerprecise ~= false
+    elseif id == "Explore" then
+        if is_class(p.targetspace, "sector") then
+            if p.destination and normalize_id(serialize_param_value(p.destination[1])) ~= normalize_id(p.targetspace) then
+                error("destination sector differs from targetspace", 0)
+            end
+            p.destination = p.destination or { to_param_lua_id(p.targetspace), {0, 0, 0} }
+        elseif not is_class(p.targetspace, "gate") and not is_class(p.targetspace, "highwayentrygate") then
+            error("targetspace must be a sector, gate or highway entry", 0)
+        end
+        p.targetspace = to_param_lua_id(p.targetspace)
+    else
+        local macros, amounts = p.objectstodeploy, p.amountstodeploy
+        if not p.destination or type(macros) ~= "table" or #macros == 0 or #macros > 50 then
+            error("deploy requires destination and 1..50 objectstodeploy", 0)
+        end
+        if amounts ~= nil and (type(amounts) ~= "table" or (#amounts > 0 and #amounts ~= #macros)) then
+            error("amountstodeploy must match objectstodeploy", 0)
+        end
+        local snapshot = M.get_orders({ ship_id = ship })
+        local storage = snapshot.deployables
+        if not storage then error(snapshot.storage_error, 0) end
+        p.objectstodeploy, p.amountstodeploy = {}, {}
+        for i, item in ipairs(macros) do
+            local macro = storage.wares[item] or item
+            local n = 1
+            if amounts and #amounts > 0 then n = number(amounts[i], 1, 4294967295, "amount") end
+            if n % 1 ~= 0 then error("amount must be an integer", 0) end
+            local free = (storage.items[macro] or 0) - (storage.reserved[macro] or 0)
+            if n > free then error("insufficient " .. tostring(macro) .. " available: " .. free, 0) end
+            storage.reserved[macro] = (storage.reserved[macro] or 0) + n
+            p.objectstodeploy[i], p.amountstodeploy[i] = macro, n
+        end
+    end
+    return p, true
 end
 
 function M.give_order(params)
     params = params or {}
     local ship_id = params.ship_id or params.id
     local order_id = params.order_id
-    if not ship_id or not order_id then
+    if not valid_id(ship_id) or type(order_id) ~= "string" or order_id == "" then
         return { ok = false, error = "ship_id and order_id are required" }
+    end
+    if params.params ~= nil and type(params.params) ~= "table" then
+        return { ok = false, error = "params must be a map" }
     end
 
     local luaid = to_64bit_id(ship_id)
@@ -380,6 +545,10 @@ function M.give_order(params)
 
     -- 1. Pre-check: IsOrderSelectableFor
     local ok_sel, selectable = call_c("IsOrderSelectableFor", order_id, luaid)
+    if ok_sel and not selectable and (order_id == "MoveTo" or order_id == "DeployObjectAtPos") then
+        order_id = order_id == "MoveTo" and "MoveWait" or deploy
+        ok_sel, selectable = call_c("IsOrderSelectableFor", order_id, luaid)
+    end
     if ok_sel and not selectable then
         return {
             ok = false,
@@ -390,23 +559,45 @@ function M.give_order(params)
         }
     end
 
-    -- Set internal gate when creating the order; SetOrderParam cannot edit it.
-    if not is_default and order_id == "MoveWait" and type(params.params) == "table" and params.params.gate ~= nil then
-        local gate = normalize_id(params.params.gate)
-        local index, err = move_through_gate(luaid, gate)
+    -- Internal / player-readonly parameters must be supplied at creation,
+    -- as in menu_interactmenu.orderDeployAtPosition and orderExplore.
+    local args, native = params.params, false
+    if navigation[order_id] then
+        local ok
+        ok, args, native = pcall(prepare_navigation, luaid, order_id, args or {}, should_enable, is_default)
+        if not ok then return { ok = false, verified = false, error = tostring(args) } end
+    end
+    if native then
+        local counted, before = call_c("GetNumOrders", luaid)
+        local ok, result = call_global("CreateOrder", luaid, order_id, args, false, false, false)
+        local index = ok and as_number(result)
         local snap = M.get_orders({ ship_id = ship_id })
+        -- Some global wrappers return no index. Accept only a new appended
+        -- entry, never an identical order already in the queue.
+        if ok and result ~= false and not index and counted and before and snap.count == before + 1 then
+            index = snap.count
+        end
+        if not index or index <= 0 then
+            return { ok = false, verified = false, error = "CreateOrder rejected " .. order_id .. ": " .. tostring(result) }
+        end
         local verified = false
-        if index then
-            for _, order in ipairs(snap.orders) do
-                if order.orderdef == order_id and (order.index == index or order.queueidx == index) then
-                    for _, param in ipairs(order.params) do
-                        if param.name == "gate" and normalize_id(param.value) == gate then
-                            verified = true
-                            break
-                        end
-                    end
-                    if verified then break end
+        for _, order in ipairs(snap.orders) do
+            if order.orderdef == order_id and (order.index == index or order.queueidx == index) then
+                local values = {}
+                for _, param in ipairs(order.params) do
+                    if param.name then values[param.name] = param.value end
                 end
+                verified = order.enabled
+                if order_id == deploy then
+                    for i, macro in ipairs(args.objectstodeploy) do
+                        verified = verified and (values.objectstodeploy or {})[i] == macro
+                            and (values.amountstodeploy or {})[i] == args.amountstodeploy[i]
+                    end
+                else
+                    local key = args.gate and "gate" or "targetspace"
+                    verified = verified and normalize_id(values[key]) == normalize_id(serialize_param_value(args[key]))
+                end
+                if verified then break end
             end
         end
         return {
@@ -415,8 +606,8 @@ function M.give_order(params)
             ship_id = normalize_id(ship_id),
             order_id = order_id,
             order_idx = index,
-            gate = gate,
-            error = not verified and (err or "created MoveWait with gate not found in the order queue") or nil,
+            gate = args.gate and normalize_id(serialize_param_value(args.gate)) or nil,
+            error = not verified and (order_id .. " created but not confirmed; check queue before retrying") or nil,
             snapshot = snap,
         }
     end
@@ -449,7 +640,7 @@ function M.give_order(params)
     end
 
     -- 3. SetOrderParam for any supplied parameters
-    local applied, param_errors = apply_order_params(luaid, target_idx, params.params)
+    local applied, param_errors = apply_order_params(luaid, target_idx, args)
 
     -- 4. Enable order (only if there were no parameter errors)
     local enable_ok = true
@@ -479,18 +670,21 @@ function M.give_order(params)
         local ok_en, res_en = call_c("EnableOrder", luaid, order_idx)
         enable_ok = ok_en and (res_en ~= false)
         if not ok_en then enable_err = tostring(res_en) end
+        if ok_en and res_en == false then
+            call_c("RemoveOrder2", luaid, order_idx, false, false, false)
+        end
     end
 
     -- 5. Read-after-write verification (strict match on order_idx / queueidx)
     local snapshot = M.get_orders({ ship_id = ship_id })
     local verified = false
-    if snapshot.ok and #param_errors == 0 then
+    if snapshot.ok and enable_ok and #param_errors == 0 then
         if is_default then
             verified = snapshot.default_order ~= nil and snapshot.default_order.id == order_id
         else
             for _, o in ipairs(snapshot.orders or {}) do
                 if o.orderdef == order_id and (o.index == order_idx or o.queueidx == order_idx) then
-                    verified = true
+                    verified = not should_enable or o.enabled
                     break
                 end
             end
@@ -504,14 +698,14 @@ function M.give_order(params)
     return {
         ok = verified and enable_ok and #param_errors == 0,
         verified = verified,
-        enabled = enable_ok,
+        enabled = enable_ok and (is_default or should_enable),
         ship_id = normalize_id(ship_id),
         order_id = order_id,
         order_idx = order_idx,
         is_default = is_default,
         applied_params = applied,
         param_errors = param_errors,
-        error = enable_err or (#param_errors > 0 and table.concat(param_errors, "; ") or nil),
+        error = enable_err or (not verified and "order not confirmed; check queue before retrying" or nil),
         snapshot = snapshot,
     }
 end
@@ -527,6 +721,9 @@ function M.manage_orders(params)
     local luaid = to_64bit_id(ship_id)
     local before = M.get_orders({ ship_id = ship_id })
     local order_idx = tonumber(params.order_idx)
+    if order_idx and (order_idx % 1 ~= 0 or order_idx < (action == "set_loop" and 0 or 1)) then
+        return { ok = false, error = "invalid order_idx" }
+    end
 
     local ok_op, res_op
     if action == "remove" then
@@ -535,15 +732,17 @@ function M.manage_orders(params)
         end
         ok_op, res_op = call_c("RemoveOrder2", luaid, order_idx, false, false, false)
         if not ok_op then
-            ok_op, res_op = call_c("RemoveOrder", luaid, order_idx)
+            ok_op, res_op = call_c("RemoveOrder", luaid, order_idx, false, false)
         end
     elseif action == "remove_all" then
         ok_op, res_op = call_c("RemoveAllOrders", luaid)
     elseif action == "set_loop" then
-        if not order_idx then
-            return { ok = false, error = "order_idx is required for action=set_loop" }
+        -- The third argument is checkonly, not the desired loop state.
+        if params.loop == false then
+            ok_op, res_op = call_c("ResetOrderLoop", luaid)
+        else
+            ok_op, res_op = call_c("SetOrderLoop", luaid, order_idx or 0, false)
         end
-        ok_op, res_op = call_c("SetOrderLoop", luaid, order_idx, params.loop == true)
     elseif action == "enable" then
         if not order_idx then
             return { ok = false, error = "order_idx is required for action=enable" }
@@ -554,11 +753,16 @@ function M.manage_orders(params)
     end
 
     local after = M.get_orders({ ship_id = ship_id })
-    local verified = ok_op
+    local verified = ok_op and res_op ~= false
     if action == "remove_all" then
-        verified = ok_op and (after.count == 0)
+        verified = verified and after.count == 0
     elseif action == "remove" and before.ok and after.ok then
-        verified = ok_op and (after.count < before.count)
+        verified = verified and after.count < before.count
+    elseif action == "set_loop" then
+        verified = verified and after.loop == (params.loop ~= false)
+    elseif action == "enable" then
+        local entry = after.orders[order_idx]
+        verified = verified and entry ~= nil and entry.enabled
     end
 
     return {
@@ -568,7 +772,7 @@ function M.manage_orders(params)
         ship_id = normalize_id(ship_id),
         before_count = before.count,
         after_count = after.count,
-        error = (not ok_op) and tostring(res_op) or nil,
+        error = not ok_op and tostring(res_op) or (not verified and action .. " rejected or not confirmed" or nil),
         snapshot = after,
     }
 end

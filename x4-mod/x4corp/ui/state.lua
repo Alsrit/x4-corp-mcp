@@ -92,7 +92,7 @@ function M.normalize_id(v)
             return hex_to_uint64_string(hex)
         end
         if s:match("^%d+$") then
-            return s:gsub("^0+(%d)", "%1")
+            return (s:gsub("^0+(%d)", "%1"))
         end
         return s
     end
@@ -554,6 +554,126 @@ function M.empire_overview()
     return out
 end
 
+M.deployable_types = {
+    lasertower = "LaserTowers", mine = "Mines", navbeacon = "NavBeacons",
+    resourceprobe = "ResourceProbes", satellite = "Satellites",
+}
+
+-- Read the entire shared storage, including types not being purchased.
+-- Fail closed on missing APIs: an incomplete loadout could sell existing stock.
+function M.deployable_storage(ship)
+    local storage = { capacity = tonumber(C.GetDefensibleDeployableCapacity(ship)), used = 0, items = {}, wares = {} }
+    for _, suffix in pairs(M.deployable_types) do
+        local count = C["GetNumAll" .. suffix](ship)
+        if count > 0 then
+            local items = ffi.new("AmmoData[?]", count)
+            local got = C["GetAll" .. suffix](items, count, ship)
+            if got ~= count then error("incomplete inventory: " .. suffix, 0) end
+            for i = 0, got - 1 do
+                local macro, amount = scalar(items[i].macro), tonumber(items[i].amount)
+                local ware = scalar(items[i].ware)
+                if ware and ware ~= "" then storage.wares[ware] = macro end
+                storage.items[macro] = (storage.items[macro] or 0) + amount
+                storage.used = storage.used + amount
+            end
+        end
+    end
+    storage.free = storage.capacity - storage.used
+    return storage
+end
+
+local function npc_skill(id, role, skill, textid)
+    local ok, npc = call_global("GetComponentData", id, role)
+    if not ok then return nil end
+    if not npc or scalar(npc) == "0" then return false end
+    local found, skills = call_global("GetComponentData", npc, "skills")
+    if found and type(skills) == "table" then
+        for _, entry in ipairs(skills) do
+            if entry.id == skill or entry.textid == textid then
+                return true, as_number(entry.value)
+            end
+        end
+    end
+    return true
+end
+
+local function drones(id)
+    local result = {}
+    for key, category in pairs({ mining = "orecollector", transport = "transport" }) do
+        local ok, n = call_c("GetNumStoredUnits", id, category, false)
+        if ok then result[key] = as_number(n) end
+    end
+    if next(result) then return result end
+end
+
+function M.station_operations(id)
+    local present, skill = npc_skill(id, "tradenpc", "management", 301)
+    local out = { has_manager = present, drones = drones(id) }
+    if skill then
+        out.manager_stars = math.floor(skill * 100 / 3 + 0.5) / 100
+        out.manager_max_jumps = math.floor(skill / 3)
+    end
+    local ok, money, production = call_global("GetComponentData", id, "money", "productionmoney")
+    local supply_ok, supply = call_c("GetSupplyBudget", id)
+    local trade_ok, trade = call_c("GetTradeWareBudget", id)
+    if ok then out.balance = as_number(money) end
+    if ok and as_number(production) and supply_ok and trade_ok and supply and trade then
+        out.recommended_budget = as_number(production) + (as_number(supply) + as_number(trade)) / 100
+    end
+    return out
+end
+
+function M.ship_operations(id, station)
+    local present, skill = npc_skill(id, "assignedpilot", "piloting", 501)
+    local out = { has_pilot = present, drones = drones(id), station = station }
+    if skill then
+        out.pilot_stars = math.floor(skill * 100 / 3 + 0.5) / 100
+        -- Skill ceiling in order.trade.routine and order.mining.routine;
+        -- actual order limits and blacklists may narrow it further.
+        if not station or station.manager_max_jumps or station.has_manager == false then
+            out.skill_max_jumps = math.max(math.floor(skill / 3), station and station.manager_max_jumps or 0)
+        end
+    end
+    local ok, n = call_c("GetNumOrders", id)
+    if ok then out.queued = as_number(n) end
+    if ffi and C then
+        pcall(function()
+            local default = ffi.new("Order[1]")
+            if C.GetDefaultOrder(default, id) then out.default = scalar(default[0].orderdef) end
+            if out.queued and out.queued > 0 then
+                local orders = ffi.new("Order3[?]", out.queued)
+                local count = C.GetOrders3(orders, out.queued, id)
+                local got, index = call_c("GetOrderQueueCurrentIdx", id)
+                index = got and as_number(index) or 1
+                if index >= 1 and index <= count then
+                    out.current = scalar(orders[index - 1].orderdef)
+                    out.state = scalar(orders[index - 1].statename)
+                end
+            end
+        end)
+        pcall(function()
+            local failure = ffi.new("OrderFailure")
+            if C.GetDefaultOrderFailure(failure, id) then
+                out.default_failure = scalar(failure.message)
+            end
+            local n = C.GetNumOrderFailures(id, true)
+            if n > 0 then
+                local failures = ffi.new("OrderFailure[?]", n)
+                n = C.GetOrderFailures(failures, n, id, true)
+                for i = 0, n - 1 do
+                    local f = failures[i]
+                    if not out.last_failure or f.timestamp > out.last_failure.time then
+                        out.last_failure = {
+                            time = tonumber(f.timestamp), order = scalar(f.orderdef), message = scalar(f.message),
+                        }
+                    end
+                end
+            end
+        end)
+    end
+    return out
+end
+
 function M.list_fleets(params)
     params = params or {}
     local limit = tonumber(params.limit) or 200
@@ -566,8 +686,15 @@ function M.list_fleets(params)
 
     local ships = {}
     local groups = {}
+    local stations = {}
     for _, id in ipairs(ids) do
         local c = M.component(id)
+        if c.commander and stations[c.commander] == nil then
+            local parent = M.to_lua_id(c.commander)
+            local ok, station = call_c("IsComponentClass", parent, "station")
+            stations[c.commander] = ok and station and M.station_operations(parent) or false
+        end
+        c.operations = M.ship_operations(M.to_lua_id(id), stations[c.commander] or nil)
         ships[#ships + 1] = c
         local commander = c.commander
         if commander and commander ~= "0" then
@@ -614,6 +741,7 @@ function M.list_stations(params)
     for _, id in ipairs(ids) do
         local c = M.component(id)
         local modules = count_any("GetNumStationModules", M.to_lua_id(id), true, false)
+        c.operations = M.station_operations(M.to_lua_id(id))
         if modules then c.modules = modules end
         stations[#stations + 1] = c
     end

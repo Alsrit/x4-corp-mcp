@@ -212,11 +212,63 @@ function M.get_logbook(params)
     }
 end
 
+local function known(id)
+    local ok, value = call_c("IsKnownToPlayer", to_64bit_id(id))
+    if ok then return value end
+end
+
+local function sector_position(id)
+    local ok, pos = call_c("GetObjectPositionInSector", to_64bit_id(id))
+    if ok and pos then return { x = pos.x, y = pos.y, z = pos.z } end
+end
+
+local function sector_objects(sector)
+    local gates, deployed = {}, {}
+    local ok, ids = call_global("GetGates", sector)
+    local gates_available = ok and type(ids) == "table"
+    for _, id in ipairs(gates_available and ids or {}) do
+        local row = { id = normalize_id(id), known = known(id), position = sector_position(id) }
+        local read, class, active, exit = call_global("GetComponentData", id, "classid", "isactive", "destination")
+        if read then
+            row.class, row.active = class, active
+            local got, accelerator = call_global("GetComponentData", id, "isaccelerator")
+            if got then row.is_accelerator = accelerator end
+            row.connected = exit ~= nil and exit ~= false and normalize_id(exit) ~= "0"
+            if row.connected then
+                local found, adjacent = call_global("GetContextByClass", exit, "sector")
+                if found and adjacent and normalize_id(adjacent) ~= "0" then
+                    row.destination_known = known(adjacent)
+                    if row.destination_known then
+                        row.destination_id = normalize_id(adjacent)
+                        local named, name = call_global("GetComponentData", adjacent, "name")
+                        if named then row.destination = name end
+                    end
+                end
+            end
+        end
+        gates[#gates + 1] = row
+    end
+    local owned, objects = call_global("GetContainedObjectsByOwner", "player", sector)
+    local objects_available = owned and type(objects) == "table"
+    for _, id in ipairs(objects_available and objects or {}) do
+        local read, deployable, class, macro = call_global("GetComponentData", id, "isdeployable", "classid", "macro")
+        if read and (deployable or get_state().deployable_types[class]) then
+            deployed[#deployed + 1] = {
+                id = normalize_id(id), class = class, macro = macro, position = sector_position(id),
+            }
+        end
+    end
+    return gates, deployed, gates_available, objects_available
+end
+
 function M.get_sector_intel(params)
     params = params or {}
     local sector_id = params.sector_id or params.id
     if not sector_id then return { ok = false, error = "sector_id is required" } end
     local luaid = to_64bit_id(sector_id)
+    local checked, sector = call_c("IsComponentClass", luaid, "sector")
+    if checked and not sector then return { ok = false, error = "not a sector: " .. tostring(sector_id) } end
+    local gates, deployed, gates_available, objects_available = sector_objects(luaid)
 
     local ok_d, name, owner, sunlight, population = call_global(
         "GetComponentData", luaid, "name", "owner", "sunlight", "population"
@@ -245,6 +297,9 @@ function M.get_sector_intel(params)
     return {
         ok = true,
         sector_id = normalize_id(sector_id),
+        known = known(sector_id),
+        gates = gates, gates_available = gates_available,
+        deployed = deployed, deployed_available = objects_available,
         name = ok_d and name or nil,
         owner = ok_d and owner or nil,
         sunlight = ok_d and as_number(sunlight) or nil,
@@ -282,61 +337,48 @@ function M.corp_diagnostics()
 
     local fleets = st.list_fleets({ limit = 500 })
     local stations = st.list_stations({ limit = 200 })
+    if not fleets.ok then return fleets end
+    if not stations.ok then return stations end
 
     local idle_ships = {}
+    local failed_ships = {}
     local damaged_ships = {}
     local stations_no_money = {}
     local stations_no_manager = {}
 
     for _, ship in ipairs(fleets.ships or {}) do
-        local sid = to_64bit_id(ship.id)
+        local ops = ship.operations
         if ship.hullpercent ~= nil and ship.hullpercent < 95 then
             damaged_ships[#damaged_ships + 1] = {
                 id = ship.id, idcode = ship.idcode, name = ship.name,
                 hullpercent = ship.hullpercent, sector = ship.sector,
             }
         end
-        local ok_no, num_orders = call_c("GetNumOrders", sid)
-        num_orders = ok_no and as_number(num_orders) or 0
-        if num_orders == 0 and not ship.commander then
-            local def_id = nil
-            if ffi and C then
-                local ok_b, buf = pcall(ffi.new, "Order[1]")
-                if ok_b then
-                    local ok_d, has_d = call_c("GetDefaultOrder", buf, sid)
-                    if ok_d and has_d then def_id = cstr(buf[0].orderdef) end
-                end
-            end
+        if ops.default_failure and ops.default_failure ~= "" then
+            failed_ships[#failed_ships + 1] = {
+                id = ship.id, name = ship.name, sector = ship.sector,
+                commander = ship.commander, operations = ops,
+            }
+        end
+        if ops.queued == 0 and not ship.commander then
+            local def_id = ops.default
             if def_id == nil or def_id == "Wait" or def_id == "HoldPosition" then
                 idle_ships[#idle_ships + 1] = {
                     id = ship.id, idcode = ship.idcode, name = ship.name,
-                    class = ship.class, sector = ship.sector, default_order = def_id,
+                    class = ship.class, sector = ship.sector, default_order = def_id, operations = ops,
                 }
             end
         end
     end
 
     for _, station in ipairs(stations.stations or {}) do
-        local stid = to_64bit_id(station.id)
-        local ok_a, money = call_global("GetAccountData", stid, "money")
-        money = ok_a and as_number(money) or 0
-        if money <= 0 then
+        local money = station.operations.balance
+        if money and money <= 0 then
             stations_no_money[#stations_no_money + 1] = {
                 id = station.id, idcode = station.idcode, name = station.name, sector = station.sector,
             }
         end
-        local has_manager = false
-        local ok_n, npcs = call_global("GetNPCs", stid)
-        if ok_n and type(npcs) == "table" then
-            for _, nid in ipairs(npcs) do
-                local ok_p, post = call_global("GetComponentData", nid, "postid")
-                if ok_p and post == "manager" then
-                    has_manager = true
-                    break
-                end
-            end
-        end
-        if not has_manager then
+        if station.operations.has_manager == false then
             stations_no_manager[#stations_no_manager + 1] = {
                 id = station.id, idcode = station.idcode, name = station.name, sector = station.sector,
             }
@@ -349,11 +391,13 @@ function M.corp_diagnostics()
             total_ships = fleets.count or 0,
             total_stations = stations.count or 0,
             idle_ships = #idle_ships,
+            failed_ships = #failed_ships,
             damaged_ships = #damaged_ships,
             stations_no_money = #stations_no_money,
             stations_no_manager = #stations_no_manager,
         },
         idle_ships = idle_ships,
+        failed_ships = failed_ships,
         damaged_ships = damaged_ships,
         stations_no_money = stations_no_money,
         stations_no_manager = stations_no_manager,

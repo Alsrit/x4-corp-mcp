@@ -74,6 +74,8 @@ def compact_fleets(data: Any, *, limit: int = 25, detail: str = "compact") -> An
             row["commander"] = s["commander"]
         if s.get("subordinates"):
             row["subs"] = s["subordinates"]
+        if s.get("operations"):
+            row["operations"] = s["operations"]
         projected.append(row)
     out: dict[str, Any] = {
         "ok": True,
@@ -104,6 +106,8 @@ def compact_stations(data: Any, *, limit: int = 25, detail: str = "compact") -> 
         }
         if st.get("idcode"):
             row["code"] = st["idcode"]
+        if st.get("operations"):
+            row["operations"] = st["operations"]
         if st.get("hullpercent") not in (None, 100):
             row["hull"] = st["hullpercent"]
         projected.append(row)
@@ -125,7 +129,9 @@ def _compact_order_params(params: Any) -> dict[str, Any]:
             continue
         ptype = str(p.get("type") or "").lower()
         name = str(p.get("name") or "")
-        if not name or ptype == "internal" or name.lower() in _NOISY_ORDER_PARAMS:
+        if not name or name.lower() in _NOISY_ORDER_PARAMS:
+            continue
+        if ptype == "internal" and name.lower() not in {"gate", "targetspace"}:
             continue
         val = p.get("value")
         if val is None or val == "" or val == {} or val == []:
@@ -142,6 +148,9 @@ def compact_orders(data: Any, *, detail: str = "compact") -> Any:
         "ship_id": data.get("ship_id"),
         "count": data.get("count", 0),
     }
+    for key in ("deployables", "storage_error", "operations", "loop", "loop_start"):
+        if key in data:
+            out[key] = data[key]
     default_order = data.get("default_order")
     if isinstance(default_order, dict):
         drow: dict[str, Any] = {"id": default_order.get("id")}
@@ -297,12 +306,16 @@ def compact_station_economy(data: Any, *, detail: str = "compact") -> Any:
         }
         if w.get("buyable"):
             row["buy"] = w.get("buy_price")
-            if w.get("buy_trade_rule_id"):
+            if w.get("buy_trade_rule_id") is not None:
                 row["buy_rule"] = w["buy_trade_rule_id"]
+            if w.get("buy_limit") is not None:
+                row["buy_limit"] = w["buy_limit"]
         if w.get("sellable"):
             row["sell"] = w.get("sell_price")
-            if w.get("sell_trade_rule_id"):
+            if w.get("sell_trade_rule_id") is not None:
                 row["sell_rule"] = w["sell_trade_rule_id"]
+            if w.get("sell_limit") is not None:
+                row["sell_limit"] = w["sell_limit"]
         wares.append(row)
     out: dict[str, Any] = {
         "ok": True,
@@ -312,6 +325,8 @@ def compact_station_economy(data: Any, *, detail: str = "compact") -> Any:
         "account": data.get("account"),
         "wares": wares,
     }
+    if data.get("operations"):
+        out["operations"] = data["operations"]
     pm_count = data.get("production_module_count", 0)
     if pm_count:
         out["production_modules"] = pm_count
