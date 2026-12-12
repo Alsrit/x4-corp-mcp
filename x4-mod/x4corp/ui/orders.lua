@@ -300,41 +300,70 @@ local function apply_order_params(luaid, target_idx, param_map)
     local by_name = {}
     for i, item in ipairs(defs) do
         if type(item) == "table" and type(item.name) == "string" then
-            by_name[item.name:lower()] = { index = i, type = item.type, name = item.name }
+            by_name[item.name:lower()] = i
         end
     end
 
+    local pending = {}
     local applied = {}
     local errors = {}
     for k, raw_val in pairs(param_map) do
-        local info = nil
-        if type(k) == "number" then
-            local d = defs[k]
-            if d then info = { index = k, type = d.type, name = d.name } end
-        elseif type(k) == "string" then
-            info = by_name[k:lower()]
-            if not info then
-                local num_k = tonumber(k)
-                if num_k and defs[num_k] then
-                    info = { index = num_k, type = defs[num_k].type, name = defs[num_k].name }
-                end
-            end
-        end
-
-        if not info then
+        local index = type(k) == "string" and (by_name[k:lower()] or tonumber(k)) or k
+        if type(defs[index]) ~= "table" then
             errors[#errors + 1] = "unknown order parameter: " .. tostring(k)
         else
-            local converted = convert_param_value(raw_val, info.type)
-            local ok_set, err_set = call_global("SetOrderParam", luaid, target_idx, info.index, nil, converted)
+            pending[index] = { key = k, value = raw_val }
+        end
+    end
+
+    -- Apply dependencies in definition order, e.g. MiningRoutine_Basic's ware
+    -- determines which sectors are valid for range.
+    local ship = to_param_lua_id(luaid)
+    for index, def in ipairs(defs) do
+        local param = pending[index]
+        if param then
+            local converted = convert_param_value(param.value, def.type)
+            local ok_set, err_set = call_global("SetOrderParam", ship, target_idx, index, nil, converted)
             if ok_set and err_set ~= false then
-                applied[#applied + 1] = info.name or tostring(info.index)
+                applied[#applied + 1] = def.name or tostring(index)
             else
-                errors[#errors + 1] = "SetOrderParam(" .. tostring(k) .. ") failed: " .. tostring(err_set)
+                errors[#errors + 1] = "SetOrderParam(" .. tostring(param.key) .. ") failed: " .. tostring(err_set)
             end
         end
     end
 
     return applied, errors
+end
+
+local function move_through_gate(ship, gate_id)
+    local gate = to_param_lua_id(gate_id)
+    local ok_exit, exit = call_global("GetComponentData", gate, "destination")
+    if not ok_exit or not exit or normalize_id(exit) == "0" then
+        return nil, "gate has no connected exit: " .. tostring(gate_id)
+    end
+    local ok_sector, sector = call_global("GetContextByClass", exit, "sector")
+    if not ok_sector or not sector or normalize_id(sector) == "0" then
+        return nil, "could not resolve the gate's destination sector"
+    end
+    local ok_id, exit_id = call_global("ConvertIDTo64Bit", exit)
+    if not ok_id or not exit_id or exit_id == 0 then
+        return nil, "could not resolve the gate's exit ID"
+    end
+    local ok_pos, pos = call_c("GetObjectPositionInSector", exit_id)
+    if not ok_pos then return nil, tostring(pos) end
+
+    -- menu_map's gate order uses the internal gate parameter. X4 9.00 can
+    -- reject that order without the required destination. Keep gate alongside
+    -- the exit position: order.move.wait uses it to allow unknown routes.
+    local ok, index = call_global("CreateOrder", ship, "MoveWait", {
+        gate = gate,
+        destination = { to_param_lua_id(sector), { pos.x, pos.y, pos.z } },
+        playerprecise = true,
+    }, false, false, false)
+    if not ok then return nil, tostring(index) end
+    index = as_number(index)
+    if not index or index <= 0 then return nil, "CreateOrder rejected the gate order" end
+    return index
 end
 
 function M.give_order(params)
@@ -361,20 +390,33 @@ function M.give_order(params)
         }
     end
 
-    -- Special case: MoveWait through an unexplored gate/accelerator uses global CreateOrder
+    -- Set internal gate when creating the order; SetOrderParam cannot edit it.
     if not is_default and order_id == "MoveWait" and type(params.params) == "table" and params.params.gate ~= nil then
-        local conv = rawget(_G, "ConvertStringToLuaID")
-        local gate_val = conv and conv(tostring(params.params.gate)) or to_64bit_id(params.params.gate)
-        local ok_g, err_g = call_global("CreateOrder", luaid, "MoveWait", { gate = gate_val }, false, false, false)
+        local gate = normalize_id(params.params.gate)
+        local index, err = move_through_gate(luaid, gate)
         local snap = M.get_orders({ ship_id = ship_id })
-        local ok_cnt = ok_g and (snap.count or 0) > 0
+        local verified = false
+        if index then
+            for _, order in ipairs(snap.orders) do
+                if order.orderdef == order_id and (order.index == index or order.queueidx == index) then
+                    for _, param in ipairs(order.params) do
+                        if param.name == "gate" and normalize_id(param.value) == gate then
+                            verified = true
+                            break
+                        end
+                    end
+                    if verified then break end
+                end
+            end
+        end
         return {
-            ok = ok_cnt,
-            verified = ok_cnt,
+            ok = verified,
+            verified = verified,
             ship_id = normalize_id(ship_id),
-            order_id = "MoveWait",
-            gate = normalize_id(params.params.gate),
-            error = (not ok_g) and tostring(err_g) or nil,
+            order_id = order_id,
+            order_idx = index,
+            gate = gate,
+            error = not verified and (err or "created MoveWait with gate not found in the order queue") or nil,
             snapshot = snap,
         }
     end
@@ -384,28 +426,30 @@ function M.give_order(params)
     if not ok_cr then
         ok_cr, order_idx = call_global("CreateOrder", luaid, order_id, is_default)
     end
+    local create_error = not ok_cr and tostring(order_idx) or nil
     order_idx = ok_cr and as_number(order_idx) or nil
     if not ok_cr or not order_idx or (not is_default and order_idx == 0) then
         return {
             ok = false,
             verified = false,
-            error = "CreateOrder failed: " .. tostring(order_idx),
+            error = "CreateOrder failed: " .. tostring(create_error or order_idx),
             ship_id = normalize_id(ship_id),
             order_id = order_id,
         }
     end
 
     local target_idx = is_default and "planneddefault" or order_idx
+    if is_default then
+        -- CreateOrder returns zero for planned defaults; inspect the draft.
+        local draft = ffi.new("Order[1]")
+        local ok_draft, found = call_c("GetPlannedDefaultOrder", draft, luaid)
+        if not ok_draft or not found or cstr(draft[0].orderdef) ~= order_id then
+            return { ok = false, verified = false, error = "could not create planned default order: " .. order_id }
+        end
+    end
 
     -- 3. SetOrderParam for any supplied parameters
     local applied, param_errors = apply_order_params(luaid, target_idx, params.params)
-    if is_default and #param_errors > 0 then
-        -- Fallback to "default" only if "planneddefault" wasn't populated
-        local ok_fb, fb_errs = apply_order_params(luaid, "default", params.params)
-        if #fb_errs < #param_errors then
-            applied, param_errors = ok_fb, fb_errs
-        end
-    end
 
     -- 4. Enable order (only if there were no parameter errors)
     local enable_ok = true
@@ -413,13 +457,24 @@ function M.give_order(params)
     if #param_errors > 0 then
         enable_ok = false
         enable_err = "aborted enable due to parameter errors: " .. table.concat(param_errors, "; ")
-        if not is_default then
+        if is_default then
+            call_c("RemovePlannedDefaultOrder", luaid)
+        else
             call_c("RemoveOrder2", luaid, order_idx, false, false, false)
         end
     elseif is_default then
-        local ok_en, res_en = call_c("EnablePlannedDefaultOrder", luaid, false)
-        enable_ok = ok_en and (res_en ~= false)
-        if not ok_en then enable_err = tostring(res_en) end
+        local ok_en, res_en = call_c("EnablePlannedDefaultOrder", luaid, true)
+        if ok_en and res_en then
+            ok_en, res_en = call_c("ResetOrderLoop", luaid)
+            if ok_en then
+                ok_en, res_en = call_c("EnablePlannedDefaultOrder", luaid, false)
+            end
+        end
+        enable_ok = ok_en and res_en == true
+        if not enable_ok then
+            call_c("RemovePlannedDefaultOrder", luaid)
+            enable_err = ok_en and "EnablePlannedDefaultOrder rejected the planned behavior" or tostring(res_en)
+        end
     elseif should_enable then
         local ok_en, res_en = call_c("EnableOrder", luaid, order_idx)
         enable_ok = ok_en and (res_en ~= false)

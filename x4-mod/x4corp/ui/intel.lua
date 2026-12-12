@@ -76,6 +76,26 @@ local function call_c(name, ...)
     return pcall(fn, ...)
 end
 
+local function ensure_cdef(name, decl)
+    if not ffi then return false end
+    local ok = pcall(ffi.typeof, name)
+    if ok then return true end
+    local cok = pcall(ffi.cdef, decl)
+    return cok and pcall(ffi.typeof, name)
+end
+
+-- Compare IDs in their normalised (string) form; fall back to X4CorpState.same_id
+-- for builds where LuaID and UniverseID differ.
+local function same_id(a, b)
+    if a == nil or b == nil then return false end
+    local st = get_state()
+    if st and st.same_id then
+        local ok, res = pcall(st.same_id, a, b)
+        if ok then return res == true end
+    end
+    return normalize_id(a) == normalize_id(b)
+end
+
 function M.get_crew(params)
     params = params or {}
     local oid = params.object_id or params.ship_id or params.id
@@ -100,9 +120,26 @@ function M.get_crew(params)
         end
     end
 
+    local ok_cap, cap = call_c("GetPeopleCapacity", luaid, "", true)
+    local capacity = ok_cap and as_number(cap) or nil
+
+    -- Crew composition (PeopleInfo: id, name, desc, amount, numtiers, canhire).
     local people = {}
-    if ffi and C then
-        local max_p = 64
+    local people_err = nil
+    local people_ctype = [[
+        typedef struct {
+            const char* id;
+            const char* name;
+            const char* desc;
+            uint32_t amount;
+            uint32_t numtiers;
+            bool canhire;
+        } PeopleInfo;
+    ]]
+    if ffi and C and ensure_cdef("PeopleInfo", people_ctype) then
+        local max_p = tonumber(capacity) or 0
+        if max_p <= 0 then max_p = 64 end
+        if max_p > 512 then max_p = 512 end
         local ok_alloc, pbuf = pcall(ffi.new, "PeopleInfo[?]", max_p)
         if ok_alloc then
             local ok_gp, got = call_c("GetPeople2", pbuf, max_p, luaid, true)
@@ -118,18 +155,24 @@ function M.get_crew(params)
                     canhire = p.canhire == true,
                 }
             end
+        else
+            people_err = tostring(pbuf)
         end
+    elseif not ffi or not C then
+        people_err = "ffi.C unavailable"
+    else
+        people_err = "PeopleInfo typedef unavailable"
     end
 
-    local ok_cap, cap = call_c("GetPeopleCapacity", luaid, "", true)
     return {
         ok = true,
         object_id = normalize_id(oid),
-        capacity = ok_cap and as_number(cap) or nil,
+        capacity = capacity,
         npcs = npcs,
         npc_count = #npcs,
         people = people,
-        people_groups = #people,
+        people_count = #people,
+        people_error = people_err,
     }
 end
 
@@ -332,7 +375,8 @@ function M.assign_crew_post(params)
         return { ok = false, error = "SetEntityToPost failed: " .. tostring(res_s) }
     end
 
-    -- Read-after-write verification: verify the SPECIFIC entity_id is now on post_id
+    -- Read-after-write verification: the NPC standing on post_id must be exactly
+    -- the requested entity_id (normalised-ID comparison), not just any NPC.
     local want_entity = normalize_id(entity_id)
     local verified = false
     local actual_entity_on_post = nil
@@ -340,11 +384,14 @@ function M.assign_crew_post(params)
     if ok_n and type(npcs) == "table" then
         for _, nid in ipairs(npcs) do
             local ok_p, p = call_global("GetComponentData", nid, "postid")
-            if ok_p and p == post_id then
+            if ok_p and tostring(p) == post_id then
                 local ok_conv, n64 = call_global("ConvertIDTo64Bit", nid)
                 local found_id = normalize_id(ok_conv and n64 or nid)
-                actual_entity_on_post = found_id
-                if found_id == want_entity then
+                if actual_entity_on_post == nil then
+                    actual_entity_on_post = found_id
+                end
+                if same_id(found_id, want_entity) then
+                    actual_entity_on_post = found_id
                     verified = true
                     break
                 end
@@ -364,7 +411,9 @@ end
 
 local function collect_contained(sector_luaid, global_name, c_num_name, c_get_name, limit)
     local ids = {}
-    local ok_g, glist = call_global(global_name, sector_luaid)
+    -- Prefer the documented Lua helpers; showonmap=true keeps the scan to
+    -- detected objects, and the third flag (stations) includes construction.
+    local ok_g, glist = call_global(global_name, sector_luaid, true, true)
     if ok_g and type(glist) == "table" then
         for i = 1, math.min(#glist, limit) do
             local ok_conv, u64 = call_global("ConvertIDTo64Bit", glist[i])
@@ -372,14 +421,15 @@ local function collect_contained(sector_luaid, global_name, c_num_name, c_get_na
         end
         return ids
     end
-    if ffi and C then
-        local ok_n, n = call_c(c_num_name, sector_luaid, false)
+    -- Fallback for builds that expose the C array exporters instead.
+    if ffi and C and ensure_cdef("UniverseID", "typedef uint64_t UniverseID;") then
+        local ok_n, n = call_c(c_num_name, sector_luaid, true)
         n = ok_n and as_number(n) or 0
         if n > limit then n = limit end
         if n > 0 then
             local ok_a, buf = pcall(ffi.new, "UniverseID[?]", n)
             if ok_a then
-                local ok_f, got = call_c(c_get_name, buf, n, sector_luaid, false)
+                local ok_f, got = call_c(c_get_name, buf, n, sector_luaid, true)
                 got = ok_f and as_number(got) or 0
                 for i = 0, got - 1 do
                     ids[#ids + 1] = normalize_id(buf[i])
@@ -395,21 +445,42 @@ local function tactical_entry(oid)
     local ok_d, name, idcode, owner, hullp, shieldp, isplayer = call_global(
         "GetComponentData", luaid, "name", "idcode", "owner", "hullpercent", "shieldpercent", "isplayerowned"
     )
-    local ok_cls, cls = call_c("GetComponentClass", luaid)
+    local norm_owner = ok_d and normalize_id(owner) or nil
+
+    local cls = nil
+    local ok_cls, cls_val = call_c("GetComponentClass", luaid)
+    if ok_cls and cls_val ~= nil then
+        cls = cstr(cls_val)
+    else
+        local ok_cd, cls_data = call_global("GetComponentData", luaid, "class")
+        if ok_cd and cls_data ~= nil then cls = cstr(cls_data) end
+    end
+
     local rel = nil
-    if ok_d and type(owner) == "string" then
-        local ok_r, r = call_global("GetUIRelation", owner)
+    if norm_owner and norm_owner ~= "" and norm_owner ~= "0" then
+        local ok_r, r = call_global("GetUIRelation", norm_owner)
         if ok_r then rel = as_number(r) end
     end
+
+    local player_owned = false
+    if ok_d then
+        if isplayer == true then
+            player_owned = true
+        else
+            local nval = as_number(isplayer)
+            if nval and nval ~= 0 then player_owned = true end
+        end
+    end
+
     return {
         id = normalize_id(oid),
-        idcode = ok_d and idcode or nil,
+        idcode = ok_d and idcode ~= nil and tostring(idcode) or nil,
         name = ok_d and name or nil,
-        owner = ok_d and owner or nil,
-        class = ok_cls and cstr(cls) or nil,
+        owner = norm_owner or (ok_d and owner or nil),
+        class = cls,
         hullpercent = ok_d and as_number(hullp) or nil,
         shieldpercent = ok_d and as_number(shieldp) or nil,
-        isplayerowned = ok_d and (isplayer == true) or false,
+        isplayerowned = player_owned,
         relation = rel,
     }
 end
@@ -419,6 +490,7 @@ function M.sector_tactical_snapshot(params)
     local sector_id = params.sector_id or params.id
     if not sector_id then return { ok = false, error = "sector_id is required" } end
     local limit = tonumber(params.limit) or 100
+    if limit < 1 then limit = 100 end
     if limit > 300 then limit = 300 end
     local sec64 = to_64bit_id(sector_id)
 
@@ -448,7 +520,9 @@ function M.order_capabilities(params)
     params = params or {}
     local ship_id = params.ship_id or params.id
     if not ship_id then return { ok = false, error = "ship_id is required" } end
-    local limit = tonumber(params.limit) or 200
+    local limit = tonumber(params.limit) or 100
+    if limit < 1 then limit = 100 end
+    if limit > 300 then limit = 300 end
     local st = get_state()
     if not st or not st.catalog then
         return { ok = false, error = "X4CorpState catalog unavailable" }
@@ -461,7 +535,11 @@ function M.order_capabilities(params)
         if #selectable >= limit then break end
         if type(item) == "table" and type(item.id) == "string" then
             local ok_s, is_sel = call_c("IsOrderSelectableFor", item.id, sid)
-            if ok_s and is_sel == true then
+            if not ok_s then
+                ok_s, is_sel = call_global("IsOrderSelectableFor", item.id, sid)
+            end
+            local selectable_now = ok_s and (is_sel == true or as_number(is_sel) == 1)
+            if selectable_now then
                 selectable[#selectable + 1] = {
                     id = item.id,
                     name = item.name,
@@ -475,6 +553,7 @@ function M.order_capabilities(params)
     return {
         ok = true,
         ship_id = normalize_id(ship_id),
+        limit = limit,
         count = #selectable,
         orders = selectable,
     }
