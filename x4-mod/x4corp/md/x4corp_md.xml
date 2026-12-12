@@ -29,44 +29,38 @@
       <cues>
         <cue name="X4Corp_ObjectDestroyed" instantiate="true">
           <conditions>
-            <event_object_destroyed />
+            <event_player_owned_destroyed />
           </conditions>
           <actions>
-            <do_if value="event.object.isplayerowned">
-              <raise_lua_event name="'x4corp.evt'" param="'object_destroyed|' + event.object.idcode" />
-            </do_if>
+            <raise_lua_event name="'x4corp.evt'" param="'object_destroyed|' + @event.param.idcode" />
           </actions>
         </cue>
 
         <cue name="X4Corp_ObjectAttacked" instantiate="true">
           <conditions>
-            <event_object_attacked />
+            <event_player_owned_attacked />
           </conditions>
           <actions>
-            <do_if value="event.object.isplayerowned">
-              <raise_lua_event name="'x4corp.evt'" param="'object_attacked|' + event.object.idcode + '|' + event.param.idcode" />
-            </do_if>
+            <raise_lua_event name="'x4corp.evt'" param="'object_attacked|' + @event.param.idcode + '|' + @event.param2.idcode" />
           </actions>
         </cue>
 
         <cue name="X4Corp_BuildFinished" instantiate="true">
           <conditions>
-            <event_build_finished />
+            <event_player_build_finished />
           </conditions>
           <actions>
-            <do_if value="event.object.isplayerowned">
-              <raise_lua_event name="'x4corp.evt'" param="'build_finished|' + event.object.idcode" />
-            </do_if>
+            <raise_lua_event name="'x4corp.evt'" param="'build_finished|' + @event.param2.idcode" />
           </actions>
         </cue>
 
         <cue name="X4Corp_TradeCompleted" instantiate="true">
           <conditions>
-            <event_trade_completed />
+            <event_trade_completed space="player.galaxy" />
           </conditions>
           <actions>
-            <do_if value="event.object.buyer.isplayerowned or event.object.seller.isplayerowned">
-              <raise_lua_event name="'x4corp.evt'" param="'trade_completed|' + event.object.ware.id + '|' + event.object.buyer.idcode + '|' + event.object.seller.idcode" />
+            <do_if value="@event.param.buyer.isplayerowned or @event.param.seller.isplayerowned">
+              <raise_lua_event name="'x4corp.evt'" param="'trade_completed|' + @event.param.ware.id + '|' + @event.param.buyer.idcode + '|' + @event.param.seller.idcode" />
             </do_if>
           </actions>
         </cue>

@@ -72,6 +72,8 @@ async def _catalog(force: bool = False) -> dict[str, Any]:
     data = await _call("catalog", {"limit": 5000}, timeout=30.0)
     if isinstance(data, dict) and data.get("ok") is False:
         raise RuntimeError(str(data.get("error")))
+    if isinstance(data, dict) and isinstance(data.get("catalog"), dict):
+        data = data["catalog"]
     _catalog_cache.update({"at": now, "data": data, "error": None})
     return data
 
@@ -180,7 +182,7 @@ def build_server() -> MCPServer:
 
     @mcp.tool()
     async def x4_catalog_search(
-        query: str,
+        query: str = "",
         kind: str = "all",
         limit: int = 50,
     ) -> dict[str, Any]:
@@ -230,7 +232,12 @@ def build_server() -> MCPServer:
                         break
         if kind in {"all", "sectors"}:
             for sector in (catalog.get("sectors") or {}).get("items", []):
-                if matches(sector):
+                haystack = (
+                    f"{sector.get('id', '')} {sector.get('name', '')}"
+                    if isinstance(sector, dict)
+                    else sector
+                )
+                if matches(haystack):
                     result["sectors"].append(sector)
                     if len(result["sectors"]) >= limit:
                         break

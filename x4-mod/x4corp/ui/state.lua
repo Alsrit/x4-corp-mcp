@@ -179,18 +179,44 @@ local function first_value(ok, ...)
     return (select(1, ...))
 end
 
+local function cdata_to_string(v)
+    if not ffi or v == nil then return nil end
+    local ok_t, is_cstr = pcall(function()
+        return ffi.istype("const char*", v) or ffi.istype("char*", v)
+    end)
+    if ok_t and is_cstr then
+        if v == nil then return nil end
+        local ok_s, s = pcall(ffi.string, v)
+        if ok_s then return s end
+    end
+    return nil
+end
+
 local function scalar(v)
     if v == nil then return nil end
     local tv = type(v)
     if tv == "string" or tv == "number" or tv == "boolean" then
         return v
     elseif tv == "cdata" then
+        local cstr = cdata_to_string(v)
+        if cstr ~= nil then
+            return cstr
+        end
         local s = strip_cdata_suffix(tostring(v))
         local n = tonumber(s)
         if n and s:match("^%-?%d+$") then
             return s -- keep 64-bit precision as a decimal string
         end
         return s
+    elseif tv == "userdata" then
+        local conv = rawget(_G, "ConvertIDTo64Bit")
+        if type(conv) == "function" then
+            local ok, u64 = pcall(conv, v)
+            if ok and u64 ~= nil then
+                return M.normalize_id(u64)
+            end
+        end
+        return M.normalize_id(tostring(v))
     end
     return nil
 end
@@ -215,16 +241,17 @@ end
 
 function M.component(id)
     local out = { id = M.normalize_id(id) }
+    local luaid = M.to_lua_id(id)
     local fields = {
-        "name", "knownname", "class", "owner", "sector", "sectorid",
-        "commander", "hull", "maxhull", "shield", "maxshield",
-        "isplayerowned", "iscommander", "isdestroyed", "macro", "idcode",
+        "name", "owner", "sector", "sectorid",
+        "hull", "hullmax", "hullpercent", "shield", "shieldmax", "shieldpercent",
+        "isplayerowned", "macro", "idcode",
     }
     local failures = {}
     for _, field in ipairs(fields) do
         local v = component_field(id, field)
         if v ~= nil then
-            if field == "owner" or field == "sector" or field == "commander" then
+            if field == "owner" or field == "sectorid" then
                 out[field] = M.normalize_id(v)
             elseif field == "idcode" then
                 out.idcode = tostring(v)
@@ -235,6 +262,43 @@ function M.component(id)
             failures[#failures + 1] = field
         end
     end
+
+    -- Class via C.GetComponentClass (or GetComponentData fallback for mocks).
+    local ok_cls, cls = call_c("GetComponentClass", luaid)
+    if ok_cls and cls ~= nil then
+        out.class = scalar(cls)
+    else
+        local cls_data = component_field(id, "class")
+        if cls_data ~= nil then out.class = cls_data end
+    end
+
+    -- Commander via global GetCommander (or GetComponentData fallback for mocks).
+    local ok_cmd, cmd = call_global("GetCommander", luaid)
+    if ok_cmd and cmd ~= nil then
+        local norm_cmd = M.normalize_id(scalar(cmd) or cmd)
+        if norm_cmd and norm_cmd ~= "0" and norm_cmd ~= "" then
+            out.commander = norm_cmd
+        end
+    else
+        local cmd_data = component_field(id, "commander")
+        if cmd_data ~= nil then
+            local norm_cmd = M.normalize_id(cmd_data)
+            if norm_cmd and norm_cmd ~= "0" and norm_cmd ~= "" then
+                out.commander = norm_cmd
+            end
+        end
+    end
+
+    -- Subordinates / iscommander via global GetSubordinates.
+    local ok_sub, subs = call_global("GetSubordinates", luaid)
+    if ok_sub and type(subs) == "table" then
+        out.subordinates = #subs
+        out.iscommander = (#subs > 0)
+    else
+        local iscmd = component_field(id, "iscommander")
+        if iscmd ~= nil then out.iscommander = (iscmd == true) end
+    end
+
     if #failures > 0 then
         out.missing_fields = failures
     end
@@ -384,22 +448,46 @@ local function get_factions(limit)
 end
 
 local function get_sectors(limit)
-    -- GetSectors is exposed as a Lua-side helper in some builds; try it first.
+    -- In X4 9.00, GetSectors(cluster) takes a cluster ID; enumerate via GetClusters.
+    local ok_cl, clusters = call_global("GetClusters", true)
+    if ok_cl and type(clusters) == "table" and #clusters > 0 then
+        local out = {}
+        local seen = {}
+        for i = 1, #clusters do
+            local ok_s, secs = call_global("GetSectors", clusters[i])
+            if ok_s and type(secs) == "table" then
+                for j = 1, #secs do
+                    if limit and #out >= limit then break end
+                    local sid = scalar(secs[j]) or M.normalize_id(secs[j])
+                    if sid and not seen[sid] then
+                        seen[sid] = true
+                        local ok_n, sname = call_global("GetComponentData", secs[j], "name")
+                        out[#out + 1] = {
+                            id = sid,
+                            name = (ok_n and sname) or nil,
+                        }
+                    end
+                end
+            end
+            if limit and #out >= limit then break end
+        end
+        return out, nil
+    end
+    -- Fallback: GetSectors() without arguments (used in mocks/older builds).
     local ok, result = call_global("GetSectors")
     if ok and type(result) == "table" then
         local out = {}
         for i = 1, #result do
-            if not limit or #out >= limit then break end
+            if limit and #out >= limit then break end
             out[#out + 1] = M.normalize_id(result[i])
         end
         return out, nil
     end
-    -- Fall back to the C API when the helper is not present.
     local okc, resultc = call_c("GetSectors")
     if okc and type(resultc) == "table" then
         local out = {}
         for i = 1, #resultc do
-            if not limit or #out >= limit then break end
+            if limit and #out >= limit then break end
             out[#out + 1] = M.normalize_id(resultc[i])
         end
         return out, nil

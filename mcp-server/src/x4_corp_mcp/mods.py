@@ -21,7 +21,9 @@ DEFAULT_GAME_PATHS = (
 )
 
 DEFAULT_USER_PATHS = (
+    "~/.config/EgoSoft/X4",
     "~/.config/EgoSoft/X4 Foundations",
+    "~/.local/share/EgoSoft/X4",
     "~/.local/share/EgoSoft/X4 Foundations",
 )
 
@@ -316,6 +318,19 @@ def _debuglog_candidates(
             user / "debug.log",
             user / "debuglog.txt",
         ]
+        # Linux Steam X4 stores per-SteamID config/logs under ~/.config/EgoSoft/X4/<steamid>/
+        if user.is_dir():
+            try:
+                for sub in user.iterdir():
+                    if sub.is_dir() and sub.name.isdigit():
+                        candidates += [
+                            sub / "debuglog.txt",
+                            sub / "debug.log",
+                            sub / "log" / "debuglog.txt",
+                            sub / "log" / "debug.log",
+                        ]
+            except OSError:
+                pass
     return candidates
 
 
