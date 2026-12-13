@@ -314,3 +314,7 @@ The Python suite covers:
   arbitrary Lua with a `_G` fallback environment; do not expose the MCP port
   beyond loopback.
 - `x4bridge.so` is a build artifact and is intentionally gitignored.
+
+## License
+
+MIT License — see [LICENSE](LICENSE).
